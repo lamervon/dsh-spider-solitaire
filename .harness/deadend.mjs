@@ -76,7 +76,7 @@ await boot(`(() => {
   const c = (id, rank, suit) => ({ id, rank, suit, faceUp: true })
   const round = Array.from({ length: 10 }, (_, i) => c('r'+i, i + 1, 0))
   localStorage.setItem('dsh.spider.game.v1', JSON.stringify({ version:1, difficulty:'four-suits', seed:1,
-    columns: [{ cards:[c('a',8,0)] }, { cards:[c('b',9,0)] }, ...Array.from({length:8}, (_, i) => ({ cards:[c('z'+i, 2, i%4)] }))],
+    columns: [{ cards:[c('a2',2,0), c('a',8,0)] }, { cards:[c('b',9,0)] }, ...Array.from({length:8}, (_, i) => ({ cards:[c('z'+i, 2, i%4)] }))],
     stock: [round], completed:0, score:500, moves:3, startedAt: Date.now()-5000, finishedAt:null, won:false }))
 })()`)
 await clickHint()

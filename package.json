@@ -1,6 +1,6 @@
 {
   "name": "@lamervon/dsh-spider-solitaire",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "type": "module",
   "description": "Spider Solitaire for the DeepSeek Harness right Sidebar: play a hand beside the conversation, with the board and statistics kept on this device",
   "license": "MIT",

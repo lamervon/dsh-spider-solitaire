@@ -54,7 +54,7 @@ const requireStub = name => {
 const source = readFileSync(join(root, 'client.js'), 'utf8')
 const marked = source.replace(
   'return {\n      // Only injected services',
-  'globalThis.__spiderInternals = { newGame, moveRun, dealStock, suggest, autoMoveTarget, isGameState, withResult, emptyStats, elapsedSeconds, isRunStart, fits, movableStart, SUITS, DICTS, loadStats, formatClock, RUNS_TO_WIN, START_SCORE, RUN_LENGTH }\n    return {\n      // Only injected services',
+  'globalThis.__spiderInternals = { newGame, moveRun, dealStock, suggest, autoMoveTarget, isGameState, upgradeGame, withResult, emptyStats, elapsedSeconds, isRunStart, fits, movableStart, SUITS, DICTS, loadStats, formatClock, RUNS_TO_WIN, START_SCORE, RUN_LENGTH, SCORE_PER_REVEAL, SCORE_PER_RUN }\n    return {\n      // Only injected services',
 )
 assert.notEqual(marked, source, 'the internals marker is missing from client.js')
 new Function('window', 'require', marked)(globalThis.window, requireStub)
@@ -88,6 +88,10 @@ for (const difficulty of ['one-suit', 'two-suits', 'four-suits']) {
   assert.equal(new Set(cards.map(card => card.id)).size, 104, `${difficulty}: card ids are unique`)
   assert.equal(new Set(cards.map(card => card.suit)).size, api.SUITS[difficulty], `${difficulty}: the suit count matches`)
   assert.equal(game.score, api.START_SCORE, `${difficulty}: opening score`)
+  assert.equal(game.score, 0, `${difficulty}: the game opens at zero`)
+  assert.equal(game.combo, 0, `${difficulty}: the combo opens at zero`)
+  assert.equal(game.bestCombo, 0, `${difficulty}: no best combo is recorded yet`)
+  assert.equal(game.version, 2, `${difficulty}: the saved schema is the combo version`)
   assert.equal(game.startedAt, null, `${difficulty}: the clock waits for the first move`)
 }
 
@@ -97,10 +101,10 @@ assert.notDeepEqual(api.newGame('four-suits', 7), api.newGame('four-suits', 8), 
 
 
 /** Build a state from column recipes, so a rule can be exercised in isolation. */
-function board(columns, { stock = [], score = 500, completed = 0 } = {}) {
+function board(columns, { stock = [], score = 0, completed = 0, combo = 0, bestCombo = combo } = {}) {
   let id = 0
   return {
-    version: 1,
+    version: 2,
     difficulty: 'four-suits',
     seed: 1,
     columns: columns.map(recipe => ({
@@ -109,6 +113,8 @@ function board(columns, { stock = [], score = 500, completed = 0 } = {}) {
     stock,
     completed,
     score,
+    combo,
+    bestCombo,
     moves: 0,
     startedAt: null,
     finishedAt: null,
@@ -183,19 +189,21 @@ function board(columns, { stock = [], score = 500, completed = 0 } = {}) {
 
 // ---- suggest outcomes ----------------------------------------------------
 
-// A legal move wins over everything else.
+// With no progress in reach but a tidy move available, the tidy move comes
+// before the stock.
 {
   const state = board([[[8, 0]], [[9, 0]], []], { stock: [[{ id: 's', rank: 1, suit: 0 }]] })
   const next = api.suggest(state)
   assert.equal(next.from, 0, 'the move is suggested')
   assert.equal(next.to, 1, 'onto the nine')
+  assert.equal(next.why, 'build', 'it is a tidy join')
 }
 
 // With no move and a full board, the suggestion is the stock.
 {
   // Two cards that cannot stack, no empty column: the stock is the only step.
   const state = board([[[9, 0]], [[5, 1]]], { stock: [[{ id: 's', rank: 1, suit: 0 }]] })
-  assert.deepEqual(api.suggest(state), { deal: true }, 'the stock is the next step')
+  assert.deepEqual(api.suggest(state), { deal: true, why: 'deal' }, 'the stock is the next step')
 }
 
 // With no move and no stock, nothing can happen: the game is over.
@@ -203,6 +211,116 @@ function board(columns, { stock = [], score = 500, completed = 0 } = {}) {
   // Two cards that cannot stack and no stock left.
   const state = board([[[9, 0]], [[5, 1]]], { stock: [] })
   assert.equal(api.suggest(state), null, 'no move and no stock ends the game')
+}
+
+// ---- smarter hints -------------------------------------------------------
+
+// Clearing a run beats merely revealing a card, even when a reveal is on offer.
+{
+  const run = Array.from({ length: 13 }, (_, offset) => [13 - offset, 2])
+  const state = board([
+    [[7, 0, false], ...run],
+    [[2, 1, false], [5, 1]],
+    [[6, 1]],
+    [],
+  ])
+  const next = api.suggest(state)
+  assert.equal(next.why, 'clear', 'the clear is preferred')
+  assert.deepEqual({ from: next.from, index: next.index, to: next.to }, { from: 0, index: 1, to: 3 })
+}
+
+// Among reveals, the same-suit home beats an off-suit home and an empty column.
+{
+  const state = board([
+    [[2, 0, false], [8, 0]],
+    [[9, 1]],
+    [[9, 0]],
+    [],
+  ])
+  const next = api.suggest(state)
+  assert.equal(next.why, 'reveal')
+  assert.deepEqual({ from: next.from, index: next.index, to: next.to }, { from: 0, index: 1, to: 2 })
+}
+
+// Moving the whole run reveals; splitting its tail does not. The hint keeps
+// the run together even when the only accepting home is off-suit.
+{
+  const state = board([
+    [[2, 0, false], [8, 0], [7, 0]],
+    [[9, 1]],
+    [[8, 1]],
+  ])
+  const next = api.suggest(state)
+  assert.equal(next.why, 'reveal')
+  assert.deepEqual({ from: next.from, index: next.index, to: next.to }, { from: 0, index: 1, to: 1 })
+}
+
+// No move reveals or clears right now; moving the ten off the nine opens its
+// column, and the hint looks one setup move ahead to find that reveal.
+{
+  const state = board([
+    [[2, 0, false], [8, 0]],
+    [[9, 1], [10, 0]],
+    [[11, 2]],
+    [[2, 1]],
+    [[2, 2]],
+    [[2, 3]],
+  ])
+  const next = api.suggest(state)
+  assert.equal(next.why, 'setup', 'the hint is a setup move')
+  assert.equal(next.goal, 'reveal', 'that uncovers a face-up card')
+  assert.deepEqual({ from: next.from, index: next.index, to: next.to }, { from: 1, index: 1, to: 2 })
+}
+
+// The only legal move makes the tableau worse and creates no opening: deal
+// rather than shuffle a card back and forth for no progress.
+{
+  const round = Array.from({ length: 10 }, (_, index) => ({
+    id: `sd${index}`, rank: 5, suit: index % 4, faceUp: false,
+  }))
+  const state = board([
+    [[2, 3], [5, 0]],
+    [[8, 1], [6, 2]],
+    [[2, 0]],
+    [[2, 1]],
+    [[2, 2]],
+    [[2, 3]],
+    [[2, 0]],
+    [[2, 1]],
+    [[2, 2]],
+    [[2, 3]],
+  ], { stock: [round] })
+  assert.deepEqual(api.suggest(state), { deal: true, why: 'deal' }, 'the stock is the useful next step')
+}
+
+// An empty column blocks the stock; the hint fills it from a column that
+// stays occupied, so the next hint can deal.
+{
+  const round = Array.from({ length: 10 }, (_, index) => ({
+    id: `sf${index}`, rank: 5, suit: index % 4, faceUp: false,
+  }))
+  const state = board([
+    [[5, 0], [8, 1]],
+    [],
+    [[9, 2]],
+    [[10, 3]],
+    [[2, 0]],
+    [[2, 1]],
+    [[2, 2]],
+    [[2, 3]],
+    [[2, 0]],
+    [[2, 1]],
+  ], { stock: [round] })
+  const next = api.suggest(state)
+  assert.equal(next.why, 'fill', 'the empty column is filled first')
+  assert.deepEqual({ from: next.from, index: next.index, to: next.to }, { from: 0, index: 1, to: 1 })
+}
+
+// With no stock and only a move that makes the tableau worse, the hint says
+// so instead of nudging the player to bounce the same card back and forth.
+{
+  const state = board([[[2, 3], [5, 0]], [[8, 1], [6, 2]]])
+  assert.deepEqual(api.suggest(state), { stuck: true, why: 'stuck' })
 }
 
 // ---- double-click auto placement ----------------------------------------
@@ -252,7 +370,9 @@ function board(columns, { stock = [], score = 500, completed = 0 } = {}) {
   assert.ok(outcome.state, 'a same-suit descending run moves')
   assert.equal(outcome.state.columns[1].cards.length, 4)
   assert.equal(outcome.state.columns[0].cards.length, 0)
-  assert.equal(outcome.state.score, 501, 'a move scores one point')
+  assert.equal(outcome.state.score, 0, 'a move that makes no progress earns nothing')
+  assert.equal(outcome.state.combo, 0)
+  assert.equal(outcome.gained, 0)
   assert.equal(outcome.state.moves, 1)
   assert.ok(outcome.state.startedAt !== null, 'the first move starts the clock')
 }
@@ -318,9 +438,85 @@ function board(columns, { stock = [], score = 500, completed = 0 } = {}) {
   assert.ok(outcome.state)
   assert.equal(outcome.cleared, 1, 'the run clears')
   assert.equal(outcome.state.completed, 1)
-  assert.ok(outcome.state.score >= 500 + 100, 'clearing scores 100')
+  assert.equal(outcome.state.score, 100 + 10, 'clearing 100 plus revealing 10 at the opening x1 combo')
+  assert.equal(outcome.state.combo, 1)
+  assert.equal(outcome.state.bestCombo, 1)
+  assert.equal(outcome.gained, 110)
   assert.equal(outcome.state.columns[0].cards.length, 1, 'the card beneath stays')
   assert.equal(outcome.state.columns[0].cards[0].faceUp, true, 'and turns face up')
+}
+
+// ---- combo scoring -------------------------------------------------------
+
+// Revealing scores at x1; moving the card back earns nothing and ends the
+// streak, and repeating the journey cannot farm points again.
+{
+  const state = board([[[6, 0, false], [5, 0]], [[6, 0]], [], ...Array.from({ length: 7 }, () => [])])
+  const first = api.moveRun(state, 0, 1, 1)
+  assert.ok(first.state)
+  assert.equal(first.state.score, 10, 'revealing a hidden card scores 10 at x1')
+  assert.equal(first.state.combo, 1)
+  assert.equal(first.state.bestCombo, 1)
+  assert.equal(first.gained, 10)
+
+  const back = api.moveRun(first.state, 1, 1, 0)
+  assert.ok(back.state)
+  assert.equal(back.state.score, 10, 'moving the card back earns nothing')
+  assert.equal(back.state.combo, 0, 'a move with no progress resets the combo')
+  assert.equal(back.state.bestCombo, 1, 'the best combo stays on record')
+  assert.equal(back.gained, 0)
+
+  const forth = api.moveRun(back.state, 0, 1, 1)
+  assert.ok(forth.state)
+  assert.equal(forth.state.score, 10, 'repeating the move does not farm points')
+  assert.equal(forth.state.combo, 0, 'a card already turned up cannot build a combo again')
+}
+
+// Consecutive reveals each add one to the multiplier; one unproductive move
+// resets it, and the next reveal starts again at x1.
+{
+  const state = board([
+    [[2, 0, false], [5, 0]],
+    [[2, 1, false], [6, 0]],
+    [[3, 0, false], [7, 0]],
+    [[8, 0, false], [4, 0]],
+    [],
+  ])
+  const first = api.moveRun(state, 0, 1, 1)
+  assert.ok(first.state)
+  assert.equal(first.state.score, 10, 'first scoring move pays x1')
+  assert.equal(first.state.combo, 1)
+
+  const second = api.moveRun(first.state, 1, 1, 2)
+  assert.ok(second.state)
+  assert.equal(second.state.score, 30, 'second consecutive reveal pays 10 x2')
+  assert.equal(second.state.combo, 2)
+  assert.equal(second.state.bestCombo, 2)
+
+  const reset = api.moveRun(second.state, 0, 0, 4)
+  assert.ok(reset.state)
+  assert.equal(reset.state.score, 30, 'an unproductive move pays nothing')
+  assert.equal(reset.state.combo, 0, 'and clears the streak')
+  assert.equal(reset.state.bestCombo, 2, 'without erasing the best combo')
+
+  const restart = api.moveRun(reset.state, 3, 1, 2)
+  assert.ok(restart.state)
+  assert.equal(restart.state.score, 40, 'the next reveal starts again at x1')
+  assert.equal(restart.state.combo, 1)
+}
+
+// A clear inherits the streak: both the 100 for the run and the 10 for the
+// card it uncovers are multiplied by the new combo.
+{
+  const run = Array.from({ length: 13 }, (_, offset) => [13 - offset, 2])
+  const state = board([[[7, 0, false], ...run], []], { score: 30, combo: 2, bestCombo: 2 })
+  const outcome = api.moveRun(state, 0, 1, 1)
+  assert.ok(outcome.state)
+  assert.equal(outcome.cleared, 1)
+  assert.equal(outcome.state.combo, 3, 'the clear extends the streak')
+  assert.equal(outcome.state.score, 30 + (100 + 10) * 3, 'the x3 multiplier applies to the whole scoring move')
+  assert.equal(outcome.state.bestCombo, 3)
+  assert.equal(outcome.gained, 330)
 }
 
 // A mixed-suit stair does NOT clear, and only its same-suit tail may move.
@@ -357,6 +553,42 @@ function board(columns, { stock = [], score = 500, completed = 0 } = {}) {
 {
   const state = board([[[1, 0]], [[1, 0]]], { stock: [] })
   assert.equal(api.dealStock(state).reason, 'stock', 'an empty stock refuses the deal')
+}
+
+// A deal earns nothing by itself, breaks the streak, and keeps the best combo.
+{
+  const round = Array.from({ length: 10 }, (_, index) => ({
+    id: `d${index}`, rank: (index % 13) + 1, suit: index % 4, faceUp: false,
+  }))
+  const state = board([[[9, 0]], [[5, 1]]], { stock: [round], score: 120, combo: 3, bestCombo: 4 })
+  const outcome = api.dealStock(state)
+  assert.ok(outcome.state)
+  assert.equal(outcome.state.score, 120, 'a deal with no cleared run earns nothing')
+  assert.equal(outcome.state.combo, 0, 'a deal resets the combo')
+  assert.equal(outcome.state.bestCombo, 4, 'the best combo survives the deal')
+  assert.equal(outcome.gained, 0)
+}
+
+// A run completed by the dealt card pays base value only: the deal has just
+// reset the combo, so a streak cannot be carried into or through it.
+{
+  const run = Array.from({ length: 12 }, (_, offset) => [13 - offset, 2, true])
+  const columns = [
+    [[6, 0, false], ...run],
+    ...Array.from({ length: 9 }, (_, index) => [[5, index % 4]]),
+  ]
+  const round = [
+    { id: 'ace', rank: 1, suit: 2, faceUp: false },
+    ...Array.from({ length: 9 }, (_, index) => ({ id: `fill${index}`, rank: 5, suit: 0, faceUp: false })),
+  ]
+  const state = board(columns, { stock: [round], score: 50, combo: 3, bestCombo: 3 })
+  const outcome = api.dealStock(state)
+  assert.ok(outcome.state)
+  assert.equal(outcome.cleared, 1, 'the dealt ace completes the run')
+  assert.equal(outcome.state.score, 150, 'a deal-cleared run pays its base 100 only')
+  assert.equal(outcome.state.combo, 0, 'the deal still resets the combo')
+  assert.equal(outcome.state.bestCombo, 3)
+  assert.equal(outcome.gained, 100)
 }
 
 // ---- win detection --------------------------------------------------------
@@ -397,25 +629,70 @@ function board(columns, { stock = [], score = 500, completed = 0 } = {}) {
   const noFlag = JSON.parse(JSON.stringify(game))
   delete noFlag.columns[0].cards[0].faceUp
   assert.equal(api.isGameState(noFlag), false, 'a card without its face flag is rejected')
+  assert.equal(api.isGameState({ ...game, combo: -1 }), false, 'a negative combo is rejected')
+  assert.equal(api.isGameState({ ...game, combo: undefined }), false, 'a combo-version board needs its combo')
+  assert.equal(api.isGameState({ ...game, bestCombo: 0, combo: 2 }), false, 'best combo cannot trail the live combo')
+
+  const legacy = JSON.parse(JSON.stringify(game))
+  legacy.version = 1
+  legacy.score = 777
+  delete legacy.combo
+  delete legacy.bestCombo
+  assert.equal(api.isGameState(legacy), true, 'a version 1 board is still readable')
+  const upgraded = api.upgradeGame(legacy)
+  assert.equal(upgraded.version, 2)
+  assert.equal(upgraded.score, 0, 'old 500-based scores are cleared')
+  assert.equal(upgraded.combo, 0)
+  assert.equal(upgraded.bestCombo, 0)
+  assert.equal(upgraded.seed, legacy.seed, 'the board survives the upgrade')
+  assert.equal(upgraded.moves, legacy.moves, 'the move count survives the upgrade')
+  assert.equal(upgraded.columns, legacy.columns)
+  assert.equal(api.upgradeGame(null), null)
+  assert.equal(api.upgradeGame({ ...legacy, difficulty: 'six-suits' }), null, 'an invalid legacy board is not upgraded')
 }
 
 // ---- statistics ----------------------------------------------------------
 
 {
   let stats = api.emptyStats()
-  stats = api.withResult(stats, 'one-suit', { won: false, score: 420, seconds: 100, moves: 30 })
+  stats = api.withResult(stats, 'one-suit', { won: false, score: 420, bestCombo: 3, seconds: 100, moves: 30 })
   assert.equal(stats['one-suit'].played, 1)
   assert.equal(stats['one-suit'].won, 0)
   assert.equal(stats['one-suit'].bestScore, 420, 'a loss still counts toward the best score')
+  assert.equal(stats['one-suit'].bestCombo, 3, 'a loss can still set the best combo')
   assert.equal(stats['one-suit'].bestSeconds, null, 'a loss sets no best time')
-  stats = api.withResult(stats, 'one-suit', { won: true, score: 610, seconds: 200, moves: 50 })
-  stats = api.withResult(stats, 'one-suit', { won: true, score: 520, seconds: 150, moves: 70 })
+  stats = api.withResult(stats, 'one-suit', { won: true, score: 610, bestCombo: 5, seconds: 200, moves: 50 })
+  stats = api.withResult(stats, 'one-suit', { won: true, score: 520, bestCombo: 2, seconds: 150, moves: 70 })
   assert.equal(stats['one-suit'].played, 3)
   assert.equal(stats['one-suit'].won, 2)
   assert.equal(stats['one-suit'].bestScore, 610, 'the highest score wins')
+  assert.equal(stats['one-suit'].bestCombo, 5, 'the longest combo wins')
   assert.equal(stats['one-suit'].bestSeconds, 150, 'the shortest time wins')
   assert.equal(stats['one-suit'].bestMoves, 50, 'the fewest moves win')
   assert.equal(stats['two-suits'].played, 0, 'other difficulties stay untouched')
+
+  // A version 1 table keeps its counts and speed records but starts score and
+  // combo records fresh: old 500-based scores are not comparable.
+  const store = new Map([['dsh.spider.stats.v1', JSON.stringify({
+    'one-suit': { played: 7, won: 2, bestScore: 1500, bestSeconds: 90, bestMoves: 40 },
+  })]])
+  globalThis.localStorage = {
+    getItem: key => store.get(key) ?? null,
+    setItem: (key, value) => { store.set(key, value) },
+  }
+  const loaded = api.loadStats()
+  assert.equal(loaded['one-suit'].played, 7, 'legacy counts carry over')
+  assert.equal(loaded['one-suit'].won, 2, 'legacy wins carry over')
+  assert.equal(loaded['one-suit'].bestScore, null, 'legacy 500-based best score is discarded')
+  assert.equal(loaded['one-suit'].bestCombo, null, 'legacy table has no combo record')
+  assert.equal(loaded['one-suit'].bestSeconds, 90, 'legacy time record carries over')
+  assert.equal(loaded['one-suit'].bestMoves, 40, 'legacy move record carries over')
+
+  store.set('dsh.spider.stats.v1', JSON.stringify(stats))
+  const reloaded = api.loadStats()
+  assert.equal(reloaded['one-suit'].bestScore, 610, 'version 2 scores reload')
+  assert.equal(reloaded['one-suit'].bestCombo, 5, 'version 2 combos reload')
+  delete globalThis.localStorage
 }
 
 // ---- copy ----------------------------------------------------------------
@@ -425,6 +702,9 @@ function board(columns, { stock = [], score = 500, completed = 0 } = {}) {
   const zh = api.DICTS.zh
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort(), 'both dictionaries carry one key set')
   assert.ok(en['title'] && zh['title'], 'the title exists in both languages')
+  assert.ok(en['score.rule'] && zh['score.rule'], 'the scoring rule is explained in both languages')
+  assert.ok(en['combo'] && zh['combo'], 'the combo label exists in both languages')
+  assert.ok(en['stats.bestCombo'] && zh['stats.bestCombo'], 'the best-combo stat exists in both languages')
   assert.ok(api.formatClock(0) === '0:00' && api.formatClock(65) === '1:05', 'the clock formats m:ss')
 }
 

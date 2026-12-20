@@ -33,12 +33,24 @@ window.__ModuleLoader__.load({
     const RUN_LENGTH = 13
     /** Runs that win the game. */
     const RUNS_TO_WIN = 8
-    /** Score per card moved between columns. */
-    const SCORE_PER_MOVE = 1
-    /** Score per completed run. */
+    /** Points for turning a hidden card face up, before the combo multiplier. */
+    const SCORE_PER_REVEAL = 10
+    /** Points for completing a king-to-ace run, before the combo multiplier. */
     const SCORE_PER_RUN = 100
-    /** The opening score every Spider implementation starts from. */
-    const START_SCORE = 500
+    /**
+     * Games open at zero: only progress earns points.
+     *
+     * A move that turns a hidden card face up or clears a run raises the combo
+     * by one and pays (revealed × 10 + cleared × 100) × combo. A move that does
+     * neither earns nothing and resets the combo, so moving a card back and
+     * forth cannot farm points; a stock deal resets it too. Saved boards from
+     * the earlier 500 + moves + 100 scoring are upgraded to this schema.
+     */
+    const START_SCORE = 0
+    /** Saved-game schema version that carries the combo score. */
+    const GAME_VERSION = 2
+    /** Saved-statistics schema version that carries combo records. */
+    const STATS_VERSION = 2
     /** One deal's flight: rise, cross, land. */
     const DEAL_FLIGHT_MS = 620
     /** Each card starts this much later than the one before it. */
@@ -117,13 +129,15 @@ window.__ModuleLoader__.load({
         next += 10
       }
       return {
-        version: 1,
+        version: GAME_VERSION,
         difficulty,
         seed,
         columns,
         stock,
         completed: 0,
         score: START_SCORE,
+        combo: 0,
+        bestCombo: 0,
         moves: 0,
         startedAt: null,
         finishedAt: null,
@@ -194,13 +208,42 @@ window.__ModuleLoader__.load({
       return 1
     }
 
+    /** How many tableau cards are still face down. */
+    function hiddenInColumns(columns) {
+      let hidden = 0
+      for (const column of columns) {
+        for (const card of column.cards) if (!card.faceUp) hidden += 1
+      }
+      return hidden
+    }
+
+    /**
+     * Score one move's progress and step the combo.
+     *
+     * Any reveal or cleared run makes the move count as progress: it raises
+     * the combo by one and multiplies every point earned on the move by that
+     * new combo. A move with neither resets the combo and pays nothing, so
+     * shuffling a card back and forth costs the streak without scoring.
+     */
+    function scoreProgress(state, revealed, cleared) {
+      const previous = state.combo ?? 0
+      const best = state.bestCombo ?? 0
+      if (revealed === 0 && cleared === 0) return { combo: 0, bestCombo: best, gain: 0 }
+      const combo = previous + 1
+      const gain = (revealed * SCORE_PER_REVEAL + cleared * SCORE_PER_RUN) * combo
+      return { combo, bestCombo: Math.max(best, combo), gain }
+    }
+
     /** Fold a transition's effects into the next state. */
-    function afterMove(state, columns, cleared, moves, scoreGain) {
+    function afterMove(state, columns, cleared, moves, scoring) {
       const next = {
         ...state,
+        version: GAME_VERSION,
         columns,
         completed: state.completed + cleared,
-        score: state.score + scoreGain,
+        score: state.score + scoring.gain,
+        combo: scoring.combo,
+        bestCombo: scoring.bestCombo,
         moves: state.moves + moves,
         startedAt: state.startedAt ?? Date.now(),
       }
@@ -218,11 +261,14 @@ window.__ModuleLoader__.load({
       if (!isRunStart(source, index)) return { reason: 'unmovable' }
       const run = source.cards.slice(index)
       if (!fits(run[0].rank, target)) return { reason: 'fit' }
+      const hiddenBefore = hiddenInColumns(state.columns)
       const columns = state.columns.map(column => ({ cards: column.cards.slice() }))
       columns[from].cards.length = index
       columns[to].cards.push(...run)
       const cleared = settleColumn(columns[from]) + settleColumn(columns[to])
-      return { state: afterMove(state, columns, cleared, 1, SCORE_PER_MOVE + cleared * SCORE_PER_RUN), cleared }
+      const revealed = hiddenBefore - hiddenInColumns(columns)
+      const scoring = scoreProgress(state, revealed, cleared)
+      return { state: afterMove(state, columns, cleared, 1, scoring), cleared, gained: scoring.gain }
     }
 
     /** Deal one stock round, or report why it is refused. */
@@ -240,9 +286,13 @@ window.__ModuleLoader__.load({
       })
       let cleared = 0
       for (const column of columns) cleared += settleColumn(column)
+      // A deal always breaks the streak and its cleared runs pay base value
+      // only: the player bought those points with a new row, not with a combo.
+      const scoring = { combo: 0, bestCombo: state.bestCombo ?? 0, gain: cleared * SCORE_PER_RUN }
       return {
-        state: { ...afterMove(state, columns, cleared, 1, cleared * SCORE_PER_RUN), stock },
+        state: { ...afterMove(state, columns, cleared, 1, scoring), stock },
         cleared,
+        gained: scoring.gain,
       }
     }
 
@@ -320,57 +370,287 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    /**
-     * What the player should do next: a move, the stock, or nothing.
-     *
-     * The three outcomes are what the hint and the end-of-game check both need:
-     * - `{ from, index, to }` — the most useful legal move;
-     * - `{ deal: true }` — no card can move, but a stock round is available.
-     *   The stock refuses to deal onto an empty column, but an empty column
-     *   always accepts a column's top card, so this branch is reached only with
-     *   every column occupied;
-     * - `null` — nothing moves and no stock remains, which ends the game.
-     */
-    function suggest(state) {
-      let best = null
-      let bestWeight = -Infinity
+    /** Width of the setup-move beam the hint search keeps at each depth. */
+    const HINT_BEAM = 40
+    /** How many setup moves ahead the hint search looks for progress. */
+    const HINT_SETUP_DEPTH = 4
+    /** Small cost per setup step, so the shortest route to progress wins ties. */
+    const HINT_STEP_COST = 12
+    /** State budget for one column's peel search in the hint planner. */
+    const HINT_PEEL_STATES = 2400
+
+    /** Every legal move that lifts a run out of one column. */
+    function movesFromColumn(state, from) {
+      const moves = []
+      const source = state.columns[from]
+      const start = movableStart(source)
+      if (start === -1) return moves
+      for (let index = start; index < source.cards.length; index += 1) {
+        const head = source.cards[index]
+        for (let to = 0; to < state.columns.length; to += 1) {
+          if (to !== from && fits(head.rank, state.columns[to])) moves.push({ from, index, to })
+        }
+      }
+      return moves
+    }
+
+    /** Every legal run move, including each suffix of a same-suit descent. */
+    function legalMoves(state) {
+      const moves = []
       for (let from = 0; from < state.columns.length; from += 1) {
-        const source = state.columns[from]
-        const start = movableStart(source)
-        if (start === -1) continue
-        for (let index = start; index < source.cards.length; index += 1) {
-          const head = source.cards[index]
-          for (let to = 0; to < state.columns.length; to += 1) {
-            if (to === from) continue
-            const target = state.columns[to]
-            if (!fits(head.rank, target)) continue
-            const top = target.cards[target.cards.length - 1]
-            const exposes = index > 0 && !source.cards[index - 1].faceUp
-            const weight = (top !== undefined && top.suit === head.suit ? 400 : 0)
-              + (exposes ? 250 : 0)
-              + (top === undefined ? -80 : 0)
-              + (source.cards.length - index) * 4
-              + head.rank
-            if (weight > bestWeight) {
-              bestWeight = weight
-              best = { from, index, to }
+        for (const move of movesFromColumn(state, from)) moves.push(move)
+      }
+      return moves
+    }
+
+    /** A collision-free key for a board, used to keep the hint search from cycling. */
+    function boardSignature(state) {
+      return state.columns
+        .map(column => column.cards
+          .map(card => `${card.id}:${card.rank}:${card.suit}:${card.faceUp ? 'u' : 'd'}`)
+          .join(','))
+        .join('|') + `#${state.stock.length}`
+    }
+
+    /**
+     * How orderly a tableau is; higher reads as a better position for the hint.
+     *
+     * Only face-up cards are inspected, so the hint cannot favour a move by
+     * peeking at a hidden card. Same-suit descents are the only runs that can
+     * clear, mixed-suit joins block them, and an empty column is breathing room.
+     */
+    function boardValue(state) {
+      let value = -hiddenInColumns(state.columns) * 2
+      for (const column of state.columns) {
+        const cards = column.cards
+        if (cards.length === 0) {
+          value += 80
+          continue
+        }
+        for (let index = 0; index + 1 < cards.length; index += 1) {
+          const low = cards[index]
+          const high = cards[index + 1]
+          if (!low.faceUp || !high.faceUp || low.rank !== high.rank + 1) continue
+          value += low.suit === high.suit ? 30 : -12
+        }
+      }
+      return value
+    }
+
+    /** Value of a scoring move: clears dominate, reveals lead the rest. */
+    function progressValue(before, outcome) {
+      const after = outcome.state
+      const cleared = after.completed - before.completed
+      const revealed = hiddenInColumns(before.columns) - hiddenInColumns(after.columns)
+      return cleared * 100000 + revealed * 4000 + boardValue(after)
+    }
+
+    /**
+     * Look for the shortest way to peel one covered column down to its hidden
+     * card: every planned move lifts a run out of that same column, onto a
+     * fitting top or an empty column elsewhere. A column with a five-card
+     * face-up pile can need several such lifts before it yields, which a
+     * one-move heuristic can never see. The search stops at the reveal and
+     * never looks at what the hidden card is, so it is not cheating.
+     * @returns `{ value, first, goal }` for the best peel plan, or null.
+     */
+    function peelPlan(state) {
+      let best = null
+      for (let target = 0; target < state.columns.length; target += 1) {
+        const column = state.columns[target]
+        if (!column.cards.some(card => !card.faceUp)) continue
+        if (movableStart(column) === -1) continue
+        const seen = new Set([boardSignature(state)])
+        const queue = [{ state, first: null, depth: 0 }]
+        let head = 0
+        let goalDepth = Infinity
+        let local = null
+        while (head < queue.length && queue.length <= HINT_PEEL_STATES) {
+          const node = queue[head]
+          head += 1
+          if (node.depth >= goalDepth) continue
+          for (const move of movesFromColumn(node.state, target)) {
+            const outcome = moveRun(node.state, move.from, move.index, move.to)
+            if (outcome.reason !== undefined) continue
+            const depth = node.depth + 1
+            const first = node.first ?? { from: move.from, index: move.index, to: move.to }
+            if (outcome.gained > 0) {
+              const value = progressValue(node.state, outcome) - depth * HINT_STEP_COST
+              if (local === null || value > local.value) local = { value, first, goal: 'reveal' }
+              if (depth < goalDepth) goalDepth = depth
+              continue
+            }
+            if (depth >= goalDepth) continue
+            const after = outcome.state
+            const signature = boardSignature(after)
+            if (seen.has(signature)) continue
+            seen.add(signature)
+            queue.push({ state: after, first, depth })
+          }
+        }
+        if (local !== null && (best === null || local.value > best.value)) best = local
+      }
+      return best
+    }
+
+    /**
+     * Plan the shortest simple route to a dealable tableau when empty columns
+     * block the stock: lift a movable suffix off a column that still keeps at
+     * least one card behind, into an empty column. Each step turns one empty
+     * column into an occupied one without uncovering hidden cards.
+     * @returns `{ first, depth, goal: 'deal' }`, or null when there are not
+     * enough cards to occupy all ten columns.
+     */
+    function fillPlan(state) {
+      if (state.stock.length === 0) return null
+      let current = state
+      let first = null
+      let steps = 0
+      while (current.columns.some(column => column.cards.length === 0)) {
+        let choice = null
+        for (let from = 0; from < current.columns.length; from += 1) {
+          const source = current.columns[from]
+          if (source.cards.length <= 1) continue
+          const start = movableStart(source)
+          if (start === -1) continue
+          for (let index = Math.max(start, 1); index < source.cards.length; index += 1) {
+            for (let to = 0; to < current.columns.length; to += 1) {
+              if (current.columns[to].cards.length !== 0) continue
+              const outcome = moveRun(current, from, index, to)
+              if (outcome.reason !== undefined || outcome.gained > 0) continue
+              const value = boardValue(outcome.state)
+              if (choice === null || value > choice.value) {
+                choice = { value, move: first ?? { from, index, to }, state: outcome.state }
+              }
             }
           }
         }
+        if (choice === null) return null
+        if (first === null) first = choice.move
+        current = choice.state
+        steps += 1
+        if (steps > state.columns.length) return null
       }
-      if (best !== null) return best
-      if (state.stock.length === 0) return null
-      return { deal: true }
+      return first === null ? null : { first, depth: steps, goal: 'deal' }
+    }
+
+    /**
+     * What the player should do next: a move (with a reason), the stock, or nothing.
+     *
+     * The hint is a bounded planner rather than a fixed ranking of single cards:
+     * - progress moves (a clear or a reveal) are scored by how well they leave
+     *   the tableau: clears first, then same-suit joins, whole runs, and columns
+     *   kept in reserve;
+     * - if none is available, a column-peel search and then a bounded beam
+     *   search look for short face-up setup lines that reach progress; if empty
+     *   columns block the stock, a fill planner looks for a route to a dealable
+     *   tableau. All of these stop at the reveal, so they never peek at hidden
+     *   cards or the stock order;
+     * - when no line improves the board, a deal is preferred over shuffling;
+     * - if nothing can make progress, `{ stuck: true }` says so instead of
+     *   cycling between two moves; `null` means no move and no stock remain,
+     *   which ends the game.
+     *
+     * Returns `{ from, index, to, why }` for a move, or `{ deal: true, why }` for
+     * the stock. `why` is one of `clear`, `reveal`, `setup` (with `goal`),
+     * `build`, `fill`, or `deal`.
+     */
+    function suggest(state) {
+      const moves = legalMoves(state)
+      const fullBoard = state.columns.every(column => column.cards.length > 0)
+      let bestProgress = null
+      let bestFallback = null
+      let bestSafeFallback = null
+      for (const move of moves) {
+        const outcome = moveRun(state, move.from, move.index, move.to)
+        if (outcome.reason !== undefined) continue
+        if (outcome.gained > 0) {
+          const value = progressValue(state, outcome)
+          if (bestProgress === null || value > bestProgress.value) {
+            bestProgress = { ...move, value, why: outcome.cleared > 0 ? 'clear' : 'reveal' }
+          }
+        } else {
+          const value = boardValue(outcome.state)
+          if (bestFallback === null || value > bestFallback.value) bestFallback = { ...move, value }
+          if (outcome.state.columns.every(column => column.cards.length > 0)
+            && (bestSafeFallback === null || value > bestSafeFallback.value)) {
+            bestSafeFallback = { ...move, value }
+          }
+        }
+      }
+      if (bestProgress !== null) {
+        const { value, ...hint } = bestProgress
+        return hint
+      }
+
+      const rootValue = boardValue(state)
+      const canDealNow = state.stock.length > 0 && fullBoard
+      let frontier = [{ state, first: null }]
+      const visited = new Set([boardSignature(state)])
+      let bestPlan = peelPlan(state)
+      for (let depth = 1; depth <= HINT_SETUP_DEPTH; depth += 1) {
+        const next = []
+        for (const node of frontier) {
+          for (const move of legalMoves(node.state)) {
+            const outcome = moveRun(node.state, move.from, move.index, move.to)
+            if (outcome.reason !== undefined) continue
+            const after = outcome.state
+            const signature = boardSignature(after)
+            if (visited.has(signature)) continue
+            visited.add(signature)
+            const first = node.first ?? { from: move.from, index: move.index, to: move.to }
+            if (outcome.gained > 0) {
+              const value = progressValue(node.state, outcome) - depth * HINT_STEP_COST
+              if (bestPlan === null || value > bestPlan.value) {
+                bestPlan = { value, first, depth, goal: outcome.cleared > 0 ? 'clear' : 'reveal' }
+              }
+              continue
+            }
+            next.push({ state: after, first, value: boardValue(after) - depth * HINT_STEP_COST })
+          }
+        }
+        if (next.length === 0) break
+        next.sort((a, b) => b.value - a.value)
+        frontier = next.slice(0, HINT_BEAM)
+      }
+      if (bestPlan !== null) return { ...bestPlan.first, why: 'setup', goal: bestPlan.goal }
+      if (state.stock.length > 0 && !canDealNow) {
+        const fill = fillPlan(state)
+        if (fill !== null) return { ...fill.first, why: 'fill' }
+      }
+      // While the stock is ready, a tidy move is only worth doing if it keeps
+      // every column occupied; freeing a column would just have to be filled
+      // again before the deal and would let the hint loop fill -> tidy -> fill.
+      const tidy = canDealNow ? bestSafeFallback : bestFallback
+      const improving = tidy !== null && tidy.value > rootValue
+      if (state.stock.length > 0 && canDealNow) {
+        if (improving) {
+          const { value, ...hint } = tidy
+          return { ...hint, why: 'build' }
+        }
+        return { deal: true, why: 'deal' }
+      }
+      if (improving) {
+        const { value, ...hint } = tidy
+        return { ...hint, why: 'build' }
+      }
+      if (bestFallback !== null) return { stuck: true, why: 'stuck' }
+      return state.stock.length === 0 ? null : { deal: true, why: 'deal' }
     }
 
     /** Whether a saved value is still a playable board. */
     function isGameState(value) {
       if (value === null || typeof value !== 'object') return false
+      if (value.version !== 1 && value.version !== GAME_VERSION) return false
       if (!Array.isArray(value.columns) || value.columns.length !== 10) return false
       if (!Array.isArray(value.stock)) return false
-      if (typeof value.score !== 'number' || typeof value.completed !== 'number') return false
+      if (typeof value.score !== 'number' || !Number.isFinite(value.score) || value.score < 0) return false
+      if (typeof value.completed !== 'number' || typeof value.moves !== 'number') return false
       if (typeof value.difficulty !== 'string' || !(value.difficulty in SUITS)) return false
-      if (typeof value.moves !== 'number') return false
+      if (value.version === GAME_VERSION) {
+        if (!Number.isInteger(value.combo) || value.combo < 0) return false
+        if (!Number.isInteger(value.bestCombo) || value.bestCombo < value.combo) return false
+      }
       for (const column of value.columns) {
         if (column === null || typeof column !== 'object' || !Array.isArray(column.cards)) return false
         for (const card of column.cards) {
@@ -392,6 +672,21 @@ window.__ModuleLoader__.load({
         }
       }
       return true
+    }
+
+    /**
+     * Bring a saved board onto the current scoring schema.
+     *
+     * Version 1 scored 500 + moves + 100 per run, which has no fair conversion
+     * into combo points: its opening 500 and its per-move points have no
+     * meaning here. An in-progress version 1 board keeps its cards, seed,
+     * clock and move count and resumes from zero; an invalid board returns
+     * null so the caller deals a new game instead.
+     */
+    function upgradeGame(value) {
+      if (!isGameState(value)) return null
+      if (value.version === GAME_VERSION) return value
+      return { ...value, version: GAME_VERSION, score: START_SCORE, combo: 0, bestCombo: 0 }
     }
 
     /** Seconds from the first move to the win, or to now. */
@@ -584,12 +879,17 @@ window.__ModuleLoader__.load({
 
     /** An empty per-difficulty record. */
     function emptyRecord() {
-      return { played: 0, won: 0, bestScore: null, bestSeconds: null, bestMoves: null }
+      return { played: 0, won: 0, bestScore: null, bestCombo: null, bestSeconds: null, bestMoves: null }
     }
 
     /** An empty statistics table. */
     function emptyStats() {
-      return { 'one-suit': emptyRecord(), 'two-suits': emptyRecord(), 'four-suits': emptyRecord() }
+      return {
+        version: STATS_VERSION,
+        'one-suit': emptyRecord(),
+        'two-suits': emptyRecord(),
+        'four-suits': emptyRecord(),
+      }
     }
 
     /** Read the statistics table with every record normalized. */
@@ -597,6 +897,10 @@ window.__ModuleLoader__.load({
       const value = parse(read(STATS_KEY))
       const stats = emptyStats()
       if (value === null || typeof value !== 'object') return stats
+      // Version 1 tracked best scores under the old 500 + moves + 100 rules;
+      // those totals are not comparable with combo scores, so the leaderboard
+      // starts fresh while played, won, time and move records carry over.
+      const legacy = value.version !== STATS_VERSION
       for (const key of DIFFICULTY_KEYS) {
         const record = value[key]
         if (record === null || typeof record !== 'object') continue
@@ -605,7 +909,8 @@ window.__ModuleLoader__.load({
         stats[key] = {
           played: count('played'),
           won: count('won'),
-          bestScore: maybe('bestScore'),
+          bestScore: legacy ? null : maybe('bestScore'),
+          bestCombo: legacy ? null : maybe('bestCombo'),
           bestSeconds: maybe('bestSeconds'),
           bestMoves: maybe('bestMoves'),
         }
@@ -620,11 +925,16 @@ window.__ModuleLoader__.load({
       const replace = (previous, next, beats) => (previous === null || beats(next, previous) ? next : previous)
       return {
         ...stats,
+        version: STATS_VERSION,
         [difficulty]: {
           played: current.played + 1,
           won: current.won + (result.won ? 1 : 0),
           // A best score counts every game; the best time and move count are wins only.
           bestScore: replace(current.bestScore, result.score, (next, previous) => next > previous),
+          // The longest combo counts every game too: a high streak can end in a loss.
+          bestCombo: result.bestCombo > 0
+            ? replace(current.bestCombo, result.bestCombo, (next, previous) => next > previous)
+            : current.bestCombo,
           bestSeconds: result.won ? replace(current.bestSeconds, result.seconds, (next, previous) => next < previous) : current.bestSeconds,
           bestMoves: result.won ? replace(current.bestMoves, result.moves, (next, previous) => next < previous) : current.bestMoves,
         },
@@ -634,7 +944,9 @@ window.__ModuleLoader__.load({
     /** Read the game to resume, or null when none is saved or it is unplayable. */
     function loadGame() {
       const value = parse(read(GAME_KEY))
-      return isGameState(value) ? value : null
+      const game = upgradeGame(value)
+      if (game !== null && value.version !== GAME_VERSION) saveGame(game)
+      return game
     }
 
     /** Persist the game. */
@@ -779,6 +1091,7 @@ window.__ModuleLoader__.load({
         record({
           won: true,
           score: state.score,
+          bestCombo: state.bestCombo ?? 0,
           seconds: elapsedSeconds(state, state.finishedAt ?? Date.now()),
           moves: state.moves,
         })
@@ -787,7 +1100,13 @@ window.__ModuleLoader__.load({
       /** Record an abandoned, unfinished game as a loss. */
       const recordAbandon = React.useCallback(() => {
         if (state.startedAt === null || state.won) return
-        record({ won: false, score: state.score, seconds: elapsedSeconds(state, Date.now()), moves: state.moves })
+        record({
+          won: false,
+          score: state.score,
+          bestCombo: state.bestCombo ?? 0,
+          seconds: elapsedSeconds(state, Date.now()),
+          moves: state.moves,
+        })
       }, [record, state])
 
       /**
@@ -855,7 +1174,13 @@ window.__ModuleLoader__.load({
         if (state.won || state.lost) return
         const ended = { ...state, lost: true, finishedAt: Date.now() }
         commit(ended, state)
-        record({ won: false, score: ended.score, seconds: elapsedSeconds(ended, ended.finishedAt), moves: ended.moves })
+        record({
+          won: false,
+          score: ended.score,
+          bestCombo: ended.bestCombo ?? 0,
+          seconds: elapsedSeconds(ended, ended.finishedAt),
+          moves: ended.moves,
+        })
       }, [commit, record, state])
 
       return { state, stats, move, deal, restart, undo, redo, giveUp, canUndo, canRedo, notice, flash }
@@ -1130,6 +1455,7 @@ window.__ModuleLoader__.load({
         ['stats.won', String(record.won)],
         ['stats.rate', `${rate}%`],
         ['stats.bestScore', orDash(record.bestScore, String)],
+        ['stats.bestCombo', orDash(record.bestCombo, n => `\u00d7${n}`)],
         ['stats.bestTime', orDash(record.bestSeconds, formatClock)],
         ['stats.bestMoves', orDash(record.bestMoves, String)],
       ]
@@ -1152,6 +1478,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'sp-stats-value' }, value),
             )),
           ),
+          h('p', { className: 'sp-dialog-note' }, t('score.rule')),
           h('p', { className: 'sp-dialog-note' }, t('stats.local')),
         ),
       )
@@ -1446,6 +1773,11 @@ window.__ModuleLoader__.load({
       const [cardWidth, setCardWidth] = React.useState(48)
       const [boardHeight, setBoardHeight] = React.useState(0)
       const [soundOn, setSoundOn] = React.useState(loadSound)
+      /** The points just earned, floated out beside the score for a moment. */
+      const [gain, setGain] = React.useState(null)
+      const previousScore = React.useRef(state.score)
+      const gainSeq = React.useRef(0)
+      const gainTimer = React.useRef(0)
       const gesture = React.useRef(null)
       const swallow = React.useRef(false)
       const boardRef = React.useRef(null)
@@ -1514,9 +1846,27 @@ window.__ModuleLoader__.load({
       // A new board invalidates both transients.
       React.useEffect(() => { setSelection(null); setHint(null) }, [state])
 
+      // Show how many points the last move earned; undo and a new deal clear it.
+      React.useEffect(() => {
+        const delta = state.score - previousScore.current
+        previousScore.current = state.score
+        if (delta <= 0) {
+          setGain(null)
+          return undefined
+        }
+        gainSeq.current += 1
+        setGain({ id: gainSeq.current, amount: delta })
+        globalThis.clearTimeout(gainTimer.current)
+        gainTimer.current = globalThis.setTimeout(() => { setGain(null) }, 1250)
+        return undefined
+      }, [state.score])
+
       // The flight overlay outlives no board: leaving it (or unmounting) must
       // clear its timer so a late callback cannot touch an unmounted board.
-      React.useEffect(() => () => { globalThis.clearTimeout(flyingTimer.current) }, [])
+      React.useEffect(() => () => {
+        globalThis.clearTimeout(flyingTimer.current)
+        globalThis.clearTimeout(gainTimer.current)
+      }, [])
 
       /** A move or deal refused because the board is finished. */
       const refuseFinished = React.useCallback(() => { if (over) game.flash(lost ? 'refuse.lost' : 'refuse.finished') }, [game, lost, over])
@@ -1774,10 +2124,11 @@ window.__ModuleLoader__.load({
       /**
        * Point at what the player should do next.
        *
-       * A card move outlines its run and target column; the stock glows when no
-       * card can move but a round is available, so the hint points at the exact
-       * thing to click. A stock that cannot be dealt while a column stands empty
-       * is explained, and a board with no move and no stock ends the game.
+       * A card move outlines its run and target column and the status line says
+       * why: a clear, a reveal, a setup step, or a tidy join before the stock.
+       * The stock glows when dealing is the best next step, or when an empty
+       * column has to be filled before dealing. A board with no move and no
+       * stock ends the game.
        */
       const onHint = React.useCallback(() => {
         if (over) {
@@ -1788,6 +2139,13 @@ window.__ModuleLoader__.load({
         if (next === null) {
           // Nothing moves and nothing is left to deal: the game is over.
           game.giveUp()
+          return
+        }
+        if (next.stuck === true) {
+          setSelection(null)
+          setHint(null)
+          setStockHint(false)
+          game.flash('hint.stuck')
           return
         }
         if (next.deal === true) {
@@ -1801,6 +2159,13 @@ window.__ModuleLoader__.load({
         setSelection(null)
         setStockHint(false)
         setHint(next)
+        game.flash(
+          next.why === 'clear' ? 'hint.clear'
+            : next.why === 'reveal' ? 'hint.reveal'
+              : next.why === 'setup' ? (next.goal === 'clear' ? 'hint.setupClear' : 'hint.setupReveal')
+                : next.why === 'fill' ? 'hint.fill'
+                  : 'hint.build',
+        )
         globalThis.setTimeout(() => { setHint(null) }, 2400)
       }, [game, refuseFinished, state, won])
 
@@ -1877,9 +2242,14 @@ window.__ModuleLoader__.load({
             )),
           ),
           h('div', { className: 'sp-meta' },
-            h('span', { className: 'sp-meta-item' },
-              h('span', { className: 'sp-meta-label' }, t('score')),
-              h('span', { className: 'sp-meta-value' }, String(state.score)),
+            h('span', { className: 'sp-meta-item sp-meta-score' },
+              h('span', { className: 'sp-meta-label', title: t('score.rule') }, t('score')),
+              h('span', { className: 'sp-meta-value', title: t('score.rule') }, String(state.score)),
+              (state.combo ?? 0) > 1 && h('span', {
+                className: 'sp-combo',
+                title: t('score.rule'),
+                'aria-label': `${t('combo')} \u00d7${state.combo}`,
+              }, `${t('combo')} \u00d7${state.combo}`),
             ),
             h('span', { className: 'sp-meta-item' },
               h('span', { className: 'sp-meta-label' }, t('moves')),
@@ -1889,6 +2259,11 @@ window.__ModuleLoader__.load({
               h('span', { className: 'sp-meta-label' }, t('time')),
               h('span', { className: 'sp-meta-value' }, formatClock(seconds)),
             ),
+            gain !== null && h('span', {
+              key: gain.id,
+              className: 'sp-gain',
+              'aria-hidden': true,
+            }, `+${gain.amount}`),
           ),
           h('div', { className: 'sp-tools' },
             // The deal is the row's main action: an accented square of the same
@@ -1920,7 +2295,12 @@ window.__ModuleLoader__.load({
               icon: soundOn ? 'sound' : 'muted',
             }),
             h('span', { className: 'sp-tools-gap' }),
-            h('span', { className: 'sp-status', role: 'status', 'aria-live': 'polite' },
+            h('span', {
+              className: 'sp-status',
+              role: 'status',
+              'aria-live': 'polite',
+              title: game.notice === null ? undefined : t(game.notice),
+            },
               game.notice === null ? '' : t(game.notice),
             ),
           ),
@@ -1976,6 +2356,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'sp-result-body' },
               h('span', null, `${t('runs')} ${state.completed}/${RUNS_TO_WIN}`),
               h('span', null, `${t('score')} ${state.score}`),
+              h('span', null, `${t('stats.bestCombo')} ${(state.bestCombo ?? 0) > 0 ? `\u00d7${state.bestCombo}` : '\u2014'}`),
               h('span', null, `${t('time')} ${formatClock(seconds)}`),
               h('span', null, `${t('moves')} ${state.moves}`),
             ),
@@ -2026,8 +2407,8 @@ window.__ModuleLoader__.load({
 
     /* Build output: the dictionaries and the stylesheet are inlined above so the
      * bundle ships one browser module with no runtime asset reads. */
-    const DICTS = {"zh":{"meta.title":"蜘蛛纸牌","meta.description":"在右侧边栏里玩经典蜘蛛纸牌：单色、双色、四色三档难度，五次发牌，撤销与重做，提示，音效，以及微软式计分。进行中的牌局、外观选择和每档难度的成绩都保存在本机浏览器中。点侧栏底部的黑桃按钮或侧栏引导页即可打开。","title":"蜘蛛纸牌","button.label":"纸牌","button.tooltip":"玩蜘蛛纸牌","guide.title":"蜘蛛纸牌","guide.description":"发 104 张牌，收齐八组顺序牌","difficulty":"难度","difficulty.one-suit":"单色","difficulty.two-suits":"双色","difficulty.four-suits":"四色","score":"得分","moves":"步数","time":"用时","runs":"已收","newGame":"新游戏","undo":"撤销","redo":"重做","hint":"提示","sound.on":"打开音效","sound.off":"关闭音效","deal":"发牌","dealCount":"剩余 {n} 次发牌","stats":"统计","close":"关闭","card.back":"背面朝上的牌","stats.played":"已玩局数","stats.won":"胜局","stats.rate":"胜率","stats.bestScore":"最高分","stats.bestTime":"最快用时","stats.bestMoves":"最少步数","stats.local":"仅保存在本机。","refuse.same":"这列已经放着了","refuse.unmovable":"只有同花色连续递减的牌才能移动","refuse.fit":"这张牌不能放在那里","refuse.faceDown":"背面朝上的牌不能移动","refuse.stockEmpty":"已经没有牌可发了","refuse.stockColumn":"有空列时不能发牌","refuse.finished":"本局已结束，请开新局","refuse.lost":"没有可走的牌也没有牌可发，请开新局","refuse.noTarget":"没有可以放下的列","hint.none":"没有可走的牌，也没有牌可发了","hint.deal":"没有可移动的牌了，发一轮牌吧","win.title":"八组牌全部收齐","win.again":"再来一局","lose.title":"没有可走的棋了","lose.note":"牌堆已发完，也没有可以移动的牌。","lose.again":"开新局","settings":"设置","settings.table":"桌面","settings.back":"牌背","settings.local":"仅保存在本机。","table.green":"绿色","table.blue":"蓝色","table.red":"红色","table.charcoal":"炭黑","back.classic":"经典蓝","back.ruby":"宝石红","back.violet":"紫罗兰","back.midnight":"午夜蓝","meta.detail":"docs/DETAIL.zh.md"},"en":{"meta.title":"Spider Solitaire","meta.description":"Plays classic Spider Solitaire in the right Sidebar: one, two or four suits, five stock deals, undo and redo, hints, sound, and Microsoft-style scoring. The running game, your appearance choices and each difficulty record stay in this browser. Open it from the spade button at the sidebar foot, or from the Sidebar guide.","title":"Spider Solitaire","button.label":"Spider","button.tooltip":"Play Spider Solitaire","guide.title":"Spider Solitaire","guide.description":"Deal out 104 cards and clear all eight runs","difficulty":"Deal","difficulty.one-suit":"1 suit","difficulty.two-suits":"2 suits","difficulty.four-suits":"4 suits","score":"Score","moves":"Moves","time":"Time","runs":"Runs","newGame":"New game","undo":"Undo","redo":"Redo","hint":"Hint","sound.on":"Turn sound on","sound.off":"Turn sound off","deal":"Deal a row","dealCount":"{n} deals left","stats":"Statistics","close":"Close","card.back":"Face-down card","stats.played":"Games played","stats.won":"Games won","stats.rate":"Win rate","stats.bestScore":"Best score","stats.bestTime":"Best time","stats.bestMoves":"Fewest moves","stats.local":"Saved on this device only.","refuse.same":"That column already holds the run","refuse.unmovable":"Only a descending same-suit run can move","refuse.fit":"That card does not fit there","refuse.faceDown":"Face-down cards cannot move","refuse.stockEmpty":"No deals left","refuse.stockColumn":"Fill every empty column before dealing","refuse.finished":"The game is over — start a new one","refuse.lost":"No move and no deals left — start a new game","refuse.noTarget":"No column accepts this run","hint.none":"No move and no deals left","hint.deal":"No card can move — deal a row","win.title":"All eight runs cleared","win.again":"Play again","lose.title":"No moves left","lose.note":"The stock is empty and no card can move.","lose.again":"New game","settings":"Settings","settings.table":"Table","settings.back":"Card back","settings.local":"Saved on this device only.","table.green":"Green","table.blue":"Blue","table.red":"Red","table.charcoal":"Charcoal","back.classic":"Classic","back.ruby":"Ruby","back.violet":"Violet","back.midnight":"Midnight","meta.detail":"docs/DETAIL.md"}}
-    const CSS = "/* Spider Solitaire board.\n *\n * Surface, ink and borders come from the host's `--dsw-alias-*` tokens so the\n * pane reads correctly in both themes. A card face is artwork: it keeps one\n * white sheet and fixed black/red pips in either theme, the way a physical card\n * does on a dark table.\n *\n * Card width and every card's `top` are computed by the board from its own\n * measured size, so the ten columns fit a narrow docked pane and a wide float\n * alike and a tall column compresses its faces instead of overflowing.\n */\n\n.sp-root {\n  --sp-gap: 6px;\n  --sp-radius: 7px;\n  /* The felt's own palette, so the table reads as a card table rather than as a\n   * panel: a deep green cloth, a darker rim where the cloth meets the rail, and\n   * the woven texture laid over both. */\n  --sp-felt: #2e8b63;\n  --sp-felt-deep: #237552;\n  --sp-felt-rim: #1a5c40;\n  --sp-felt-ink: rgba(255, 255, 255, 0.82);\n  --sp-felt-ink-dim: rgba(255, 255, 255, 0.55);\n  position: relative;\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  box-sizing: border-box;\n  min-width: 0;\n  min-height: 0;\n  height: 100%;\n  padding: 10px 12px 12px;\n  color: var(--dsw-alias-label-primary);\n  font-family: var(--dsw-font-family);\n  font-size: 13px;\n  background: var(--dsw-alias-bg-base);\n}\n\n/* ---- table ------------------------------------------------------------ */\n\n/* The table is the cloth itself: a deep green that vignettes toward the rail,\n * with a fine weave over it and a hairline highlight where the cloth is stitched\n * in. It wraps the felt, the stock and the cleared-run row, so everything the\n * player touches sits on one surface. */\n.sp-table {\n  position: relative;\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  box-sizing: border-box;\n  min-width: 0;\n  min-height: 0;\n  padding: 10px 10px 8px;\n  overflow: hidden;\n  background-color: var(--sp-felt);\n  /* Two woven passes at a hairline scale give felt's grain without a texture\n   * image, and the radial vignette darkens the rail end where the eye rests. */\n  background-image:\n    repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.022) 0 1px, transparent 1px 3px),\n    repeating-linear-gradient(-45deg, rgba(0, 0, 0, 0.05) 0 1px, transparent 1px 3px),\n    radial-gradient(120% 90% at 50% 0%, rgba(255, 255, 255, 0.07) 0%, transparent 55%),\n    radial-gradient(140% 120% at 50% 115%, var(--sp-felt-rim) 0%, transparent 62%);\n  border: 1px solid var(--sp-felt-rim);\n  border-radius: 14px;\n  box-shadow:\n    inset 0 1px 0 rgba(255, 255, 255, 0.1),\n    inset 0 -18px 30px -18px rgba(0, 0, 0, 0.55),\n    0 2px 10px rgba(0, 0, 0, 0.22);\n}\n\n/* A stitched hairline just inside the rail, on the light-and-dark pair the\n * host's own surfaces use so the seam reads in both themes. */\n.sp-table::before {\n  content: '';\n  position: absolute;\n  inset: 6px;\n  border: 1px solid rgba(255, 255, 255, 0.09);\n  border-radius: 9px;\n  pointer-events: none;\n}\n\n/* The table's contents sit above the weave. */\n.sp-table > * {\n  position: relative;\n}\n\n/* ---- felt colours ----------------------------------------------------- */\n\n/* The felt is four variables, so a colour choice replaces the cloth without\n * touching the weave, the vignette, or anything drawn on it. Each palette keeps\n * the same relationship the default green has: a lit cloth, a deeper body a\n * step down, and a dark rail where it meets the table's edge. */\n.sp-table.sp-felt-blue {\n  --sp-felt: #2f6fa8;\n  --sp-felt-deep: #245a8a;\n  --sp-felt-rim: #1a4670;\n}\n\n.sp-table.sp-felt-red {\n  --sp-felt: #a63a50;\n  --sp-felt-deep: #8a2c3f;\n  --sp-felt-rim: #6b2233;\n}\n\n.sp-table.sp-felt-charcoal {\n  --sp-felt: #5a5d63;\n  --sp-felt-deep: #474a50;\n  --sp-felt-rim: #3a3d43;\n}\n\n/* ---- card-back colours ------------------------------------------------ */\n\n/* The back choice sets the ink and weave scale the shared card-back recipe\n * reads, so every back — tableau, stock, flight, cleared pile — repaints at\n * once and no two can drift apart. */\n.sp-table.sp-backs-classic {\n  --sp-back-ink: #2f68b0;\n  --sp-back-scale: 7px;\n}\n\n.sp-table.sp-backs-ruby {\n  --sp-back-ink: #b03050;\n  --sp-back-scale: 7px;\n}\n\n.sp-table.sp-backs-violet {\n  --sp-back-ink: #6444a0;\n  --sp-back-scale: 8px;\n}\n\n.sp-table.sp-backs-midnight {\n  --sp-back-ink: #33415c;\n  --sp-back-scale: 6px;\n}\n\n/* ---- head ------------------------------------------------------------- */\n\n.sp-head {\n  position: relative;\n  z-index: 20;\n  display: flex;\n  flex: 0 0 auto;\n  flex-direction: column;\n  gap: 8px;\n  padding-bottom: 10px;\n  border-bottom: 0.5px solid var(--dsw-alias-border-l1);\n  margin-bottom: 10px;\n}\n\n.sp-title-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.sp-title-group {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  min-width: 0;\n}\n\n.sp-title {\n  overflow: hidden;\n  font-size: 14px;\n  font-weight: 600;\n  line-height: 1.3;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sp-badge {\n  flex: none;\n  padding: 1px 7px;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n  line-height: 1.6;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 0.5px solid var(--dsw-alias-border-l2);\n  border-radius: 999px;\n}\n\n.sp-head-actions {\n  display: flex;\n  flex: none;\n  gap: 4px;\n  align-items: center;\n}\n\n.sp-icon-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 26px;\n  height: 26px;\n  padding: 0;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  font-size: 14px;\n  line-height: 1;\n  background: transparent;\n  border: 0.5px solid transparent;\n  border-radius: var(--dsw-radius-xs);\n  cursor: pointer;\n}\n\n@media (hover: hover) {\n  .sp-icon-btn:hover {\n    color: var(--dsw-alias-label-primary);\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n\n.sp-icon-btn:focus-visible,\n.sp-tool:focus-visible,\n.sp-stock:focus-visible,\n.sp-menu-item:focus-visible,\n.sp-result-btn:focus-visible,\n.sp-dialog-close:focus-visible,\n.sp-foot-action:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  outline-offset: 1px;\n}\n\n.sp-icon-on {\n  color: var(--dsw-alias-label-primary);\n  background: var(--dsw-alias-interactive-bg-active);\n}\n\n.sp-meta {\n  display: flex;\n  gap: 14px;\n  align-items: baseline;\n}\n\n.sp-meta-item {\n  display: flex;\n  gap: 4px;\n  align-items: baseline;\n  min-width: 0;\n}\n\n.sp-meta-label {\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11px;\n}\n\n.sp-meta-value {\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  font-weight: 500;\n}\n\n/* The tool row: four square buttons on one baseline, then the status line. The\n * buttons share a 30px box, a 1px inset highlight and a soft shadow, so the row\n * reads as a set of controls rather than as loosely spaced glyphs. */\n.sp-tools {\n  display: flex;\n  gap: 6px;\n  align-items: center;\n}\n\n.sp-tool {\n  display: inline-flex;\n  flex: none;\n  align-items: center;\n  justify-content: center;\n  box-sizing: border-box;\n  width: 30px;\n  height: 30px;\n  padding: 0;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 0.5px solid var(--dsw-alias-border-l3);\n  border-radius: var(--dsw-radius-sm);\n  box-shadow: 0 1px 2px var(--dsw-alias-bg-mask-2), inset 0 1px 0 rgba(255, 255, 255, 0.5);\n  cursor: pointer;\n  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease, transform 0.08s ease;\n}\n\n@media (hover: hover) {\n  .sp-tool:not(:disabled):hover {\n    color: var(--dsw-alias-label-primary);\n    background: var(--dsw-alias-interactive-bg-hover-solid);\n    border-color: var(--dsw-alias-border-l4);\n  }\n}\n\n/* A press sinks the button a fraction, so the click has physical feedback. */\n.sp-tool:not(:disabled):active {\n  background: var(--dsw-alias-interactive-bg-active);\n  box-shadow: inset 0 1px 2px var(--dsw-alias-bg-mask-2);\n  transform: translateY(0.5px);\n}\n\n.sp-tool:disabled {\n  color: var(--dsw-alias-label-dimmed);\n  background: transparent;\n  border-color: var(--dsw-alias-border-l1);\n  box-shadow: none;\n  cursor: default;\n}\n\n/* A toggle in its on state: the accent border and ink say \"this is active\". */\n.sp-tool-on,\n.sp-tool-on:not(:disabled):hover {\n  color: var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  background: var(--dsw-alias-interactive-bg-active);\n  border-color: var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n}\n\n.sp-tool svg {\n  display: block;\n}\n\n/* The New game button is the row's primary action: the same square as the icon\n * tools beside it, filled with the primary ink so it is found at a glance. Its\n * name lives in the accessible label and the tooltip. */\n.sp-new {\n  display: inline-flex;\n  flex: none;\n  align-items: center;\n  justify-content: center;\n  box-sizing: border-box;\n  width: 30px;\n  height: 30px;\n  padding: 0;\n  color: var(--dsw-alias-label-primary-foreground);\n  font: inherit;\n  background: var(--dsw-alias-button-primary-fill);\n  border: 0.5px solid transparent;\n  border-radius: var(--dsw-radius-sm);\n  box-shadow: 0 1px 2px var(--dsw-alias-bg-mask-2);\n  cursor: pointer;\n  transition: background-color 0.12s ease, transform 0.08s ease;\n}\n\n@media (hover: hover) {\n  .sp-new:hover {\n    background: var(--dsw-alias-button-primary-hover);\n  }\n}\n\n.sp-new:active {\n  transform: translateY(0.5px);\n}\n\n.sp-new:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  outline-offset: 1px;\n}\n\n.sp-new svg {\n  display: block;\n}\n\n/* A hairline separates the primary action from the icon tools beside it. */\n.sp-tools-sep {\n  flex: none;\n  width: 1px;\n  height: 18px;\n  margin: 0 2px;\n  background: var(--dsw-alias-border-l2);\n}\n\n/* The status line takes the row's remaining width and never pushes the buttons. */\n.sp-tools-gap {\n  flex: 1;\n  min-width: 0;\n}\n\n.sp-status {\n  overflow: hidden;\n  color: var(--dsw-alias-state-warn-label);\n  font-size: 11px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n/* The new-game menu drops under the header's actions. */\n.sp-menu {\n  position: absolute;\n  top: 28px;\n  right: 0;\n  z-index: 40;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 180px;\n  padding: 6px;\n  background: var(--dsw-alias-bg-overlay);\n  border: 0.5px solid var(--dsw-alias-border-l2);\n  border-radius: var(--dsw-radius-sm);\n  box-shadow: 0 8px 24px var(--dsw-alias-bg-mask-2);\n}\n\n.sp-menu-head {\n  padding: 4px 8px 6px;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11px;\n}\n\n.sp-menu-item {\n  display: flex;\n  gap: 12px;\n  align-items: center;\n  justify-content: space-between;\n  padding: 6px 8px;\n  color: var(--dsw-alias-label-primary);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  background: transparent;\n  border: 0;\n  border-radius: var(--dsw-radius-xs);\n  cursor: pointer;\n}\n\n@media (hover: hover) {\n  .sp-menu-item:hover {\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n\n.sp-menu-on {\n  background: var(--dsw-alias-interactive-bg-active);\n}\n\n.sp-menu-suits {\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n}\n\n/* ---- board ------------------------------------------------------------ */\n\n/* The tableau takes the remaining height; each column is a positioned box whose\n * cards carry explicit tops, and the columns sit flush with the pane's edges. */\n.sp-board {\n  position: relative;\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow: hidden;\n  touch-action: none;\n}\n\n.sp-tableau {\n  display: grid;\n  grid-template-columns: repeat(10, minmax(0, 1fr));\n  gap: var(--sp-gap);\n  height: 100%;\n}\n\n.sp-col {\n  position: relative;\n  min-width: 0;\n  height: 100%;\n  border-radius: var(--sp-radius);\n}\n\n/* An empty column is a slot printed on the cloth: a shaded well rather than a\n * theme border, so it reads as part of the table at every theme. */\n.sp-col-empty::before {\n  content: '';\n  position: absolute;\n  top: 0;\n  left: 0;\n  box-sizing: border-box;\n  width: 100%;\n  aspect-ratio: 5 / 7;\n  background: rgba(0, 0, 0, 0.1);\n  border: 1px dashed rgba(255, 255, 255, 0.2);\n  border-radius: var(--sp-radius);\n}\n\n/* The drop target lifts out of the cloth: a lighter well with a bright rim. */\n.sp-col-drop::before {\n  content: '';\n  position: absolute;\n  top: -2px;\n  left: -2px;\n  z-index: 0;\n  box-sizing: border-box;\n  width: calc(100% + 4px);\n  aspect-ratio: 5 / 7;\n  background: rgba(255, 255, 255, 0.16);\n  border: 1.5px solid rgba(255, 255, 255, 0.75);\n  border-radius: calc(var(--sp-radius) + 2px);\n  box-shadow: 0 0 12px rgba(255, 255, 255, 0.18);\n}\n\n.sp-col-hint::after {\n  content: '';\n  position: absolute;\n  top: -3px;\n  left: -3px;\n  width: calc(100% + 6px);\n  height: calc(100% + 6px);\n  border: 1.5px solid #ffd75e;\n  border-radius: calc(var(--sp-radius) + 3px);\n  box-shadow: 0 0 10px rgba(255, 215, 94, 0.35);\n  pointer-events: none;\n  animation: sp-pulse 1s ease-in-out infinite;\n}\n\n@keyframes sp-pulse {\n  0%, 100% { opacity: 0.2; }\n  50% { opacity: 0.85; }\n}\n\n/* ---- deal flight ------------------------------------------------------ */\n\n/* The flying cards sit above the tableau on their own layer, which takes no\n * clicks: a stray press mid-flight must reach the real cards underneath. The\n * layer is the felt's child, so the coordinates measured for each flight are\n * the ones used to place it. */\n.sp-fly-layer {\n  position: absolute;\n  inset: 0;\n  z-index: 55;\n  pointer-events: none;\n}\n\n.sp-fly {\n  position: absolute;\n  top: 0;\n  left: 0;\n  width: var(--sp-fly-w);\n  height: var(--sp-fly-h);\n  /* In flight the card is lifted off the table, so it carries the one shadow a\n   * back does not: the shared recipe supplies the rest. */\n  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.3);\n  transform-origin: top left;\n  transition-property: transform;\n  transition-timing-function: cubic-bezier(0.32, 0.72, 0.24, 1);\n  will-change: transform;\n}\n\n/* A landed card is a touch flatter, so the eye reads it as settled rather than\n * still hovering over the pile. */\n.sp-fly-arrived {\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);\n}\n\n/* ---- cards ------------------------------------------------------------ */\n\n/* Every size on a face is a share of the card itself, in `cq` units of the\n * card's own container: a 24px card in a narrow dock and a 56px card in a wide\n * float both keep a legible corner and a centred pip instead of spilling the\n * same fixed 10px glyph over a small face. */\n.sp-card {\n  position: absolute;\n  left: 0;\n  container-type: size;\n  box-sizing: border-box;\n  width: 100%;\n  aspect-ratio: 5 / 7;\n  margin: 0;\n  overflow: hidden;\n  color: #1b1b1f;\n  font-family: var(--dsw-font-family);\n  background: #fdfdfb;\n  border: 0.5px solid rgba(0, 0, 0, 0.24);\n  border-radius: var(--sp-radius);\n  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.16);\n  user-select: none;\n  -webkit-user-select: none;\n}\n\n.sp-red {\n  color: #c8102e;\n}\n\n/* The corner reads rank and suit side by side, not stacked: a covered card may\n * show only its top strip, and one row of large lettering fits in that strip\n * where a stacked rank-over-suit would push the suit out of sight. */\n.sp-corner {\n  position: absolute;\n  top: 2px;\n  left: 3px;\n  display: flex;\n  flex-direction: row;\n  gap: 1px;\n  align-items: baseline;\n  font-size: clamp(11px, 40cqw, 19px);\n  font-weight: 650;\n  letter-spacing: -0.02em;\n  line-height: 1;\n}\n\n/* The bottom index mirrors the top one: the same rank and suit, rotated to face\n * the other way. It is anchored to the bottom-right corner by right/bottom, and\n * its width is its content, so the corner it measures from is stable on every\n * card width — a shrinking flex box would drag its `left` back toward the top\n * index on the narrowest faces. */\n.sp-corner-br {\n  top: auto;\n  right: 3px;\n  bottom: 2px;\n  left: auto;\n  width: max-content;\n  flex-direction: row-reverse;\n  transform: rotate(180deg);\n}\n\n.sp-suit {\n  font-size: clamp(9px, 34cqw, 16px);\n  line-height: 1;\n}\n\n/* The centre pip sits in the middle of the face, clear of both corner indexes:\n * without its own positioning it would fall into the top-left corner and read\n * as a second suit glyph beside the rank. */\n.sp-pip {\n  position: absolute;\n  top: 50%;\n  left: 50%;\n  font-size: clamp(9px, 44cqw, 28px);\n  line-height: 1;\n  opacity: 0.9;\n  transform: translate(-50%, -50%);\n}\n\n/* On the narrowest docked panes a card is about 19px wide and the two index\n * rows plus a centre pip cannot all fit. The pip steps aside there, and the\n * mirrored bottom index follows on faces too small to hold it at its corner:\n * the top index alone still names the card, and a squeezed second glyph only\n * muddles the face. */\n@container (max-width: 26px) {\n  .sp-pip {\n    display: none;\n  }\n}\n\n@container (max-width: 22px) {\n  .sp-corner-br {\n    display: none;\n  }\n}\n\n/* A selected run reads on the strip each card leaves uncovered, not on its\n * outline: the cards stack, so an outline sits under the next card and only the\n * bottom of the pile would show it. Each selected card therefore gains a tinted\n * face and a bar along its top edge, which is exactly the part the player sees. */\n.sp-card-selected {\n  background: #f2fbf4;\n}\n\n.sp-card-selected::after {\n  content: '';\n  position: absolute;\n  top: 0;\n  right: 0;\n  left: 0;\n  height: 3px;\n  background: var(--dsw-alias-state-success-primary);\n  border-radius: 2px 2px 0 0;\n  pointer-events: none;\n}\n\n/* A dark theme keeps the same signal: the tint goes deeper instead of lighter. */\nbody[data-ds-dark-theme] .sp-card-selected {\n  background: #e8f6ec;\n}\n\n/* The pile's last card owns its full outline, so the selection also reads as a\n * closed shape at the end of the run. */\n.sp-card-selected.sp-card-selected-last {\n  box-shadow: 0 0 0 2px var(--dsw-alias-state-success-primary), 0 2px 6px rgba(0, 0, 0, 0.22);\n}\n\n.sp-card-lifted {\n  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.34);\n  cursor: grabbing;\n  will-change: transform;\n}\n\n.sp-card:not(.sp-back) {\n  cursor: grab;\n}\n\n/* A back is a blue sheet with a hairline inset, drawn from the same corner\n * radius as a face so a dealt stack reads as one pile. */\n/* ---- card backs ------------------------------------------------------- */\n\n/* One card-back recipe for every place a back is drawn: a face-down card in a\n * column, a card in the stock, a card in flight, and a cleared run's slot. The\n * pattern, radius, rim and shadow are declared once here so no pile looks like a\n * different deck from the row beside it. Only elevation differs, and the layer\n * that needs it adds a shadow of its own. */\n.sp-back,\n.sp-stock-back,\n.sp-fly {\n  box-sizing: border-box;\n  /* The colour and the weave's scale are variables so a card-back choice\n   * repaints every back at once; the two gradients keep the cloth's weave. */\n  background:\n    linear-gradient(135deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%) 0 0 / var(--sp-back-scale, 7px) var(--sp-back-scale, 7px),\n    linear-gradient(315deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%) 0 0 / var(--sp-back-scale, 7px) var(--sp-back-scale, 7px),\n    var(--sp-back-ink, #2f68b0);\n  border: 0.5px solid rgba(0, 0, 0, 0.35);\n  border-radius: var(--sp-radius);\n  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.16);\n}\n\n/* The hairline inset every back carries, drawn with a pseudo-element so a stock\n * card and a tableau card cannot drift apart: all get the same ring at the same\n * inset. */\n.sp-back::before,\n.sp-stock-back::before,\n.sp-fly::before,\n.sp-run-done::before {\n  content: '';\n  position: absolute;\n  inset: 2px;\n  border: 1px solid rgba(255, 255, 255, 0.28);\n  border-radius: calc(var(--sp-radius) - 2px);\n  pointer-events: none;\n}\n\n/* A narrow docked pane leaves a 24px card, so the strip a covered card shows is\n * the card's own top edge: a soft shadow above each face-up card separates the\n * piles and marks where one card ends and the next begins. */\n.sp-card[data-rank] {\n  box-shadow: 0 -1px 0 rgba(0, 0, 0, 0.18), 0 1px 1px rgba(0, 0, 0, 0.16);\n}\n\n/* ---- cleared runs and the stock -------------------------------------- */\n\n/* The foot is one row: the eight cleared-run slots at the left, the stock a\n * short step in from the right edge, so the row reads as one table rather than\n * a pile stranded in the corner. Both piles draw at the tableau's card size;\n * on a pane too narrow to fit eight cards plus the stock, the slots give way\n * first so the stock keeps its full card width. */\n.sp-foot {\n  display: flex;\n  flex: 0 0 auto;\n  gap: 10px;\n  align-items: flex-end;\n  justify-content: space-between;\n  min-width: 0;\n  padding-top: 8px;\n  padding-right: 4px;\n}\n\n/* The cleared runs stack their progress label under the eight slots, so the\n * slots use the row's full width and all eight sit at card width. */\n.sp-run-area {\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  gap: 4px;\n  align-items: flex-start;\n  min-width: 0;\n}\n\n.sp-run-label {\n  flex: none;\n  color: var(--sp-felt-ink-dim);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n  line-height: 1;\n}\n\n/* Eight slots at one card's width each, so a cleared run draws as the card it\n * cleared. Each column takes an equal share of the row, capped at a card's\n * width: the slots sit at card size whenever the pane holds them, and shrink\n * together — never into the stock — when it does not. The cap subtracts the\n * row's own gaps, so all eight land on card width at once. */\n.sp-foundation {\n  display: grid;\n  flex: 1 1 auto;\n  align-self: stretch;\n  width: 100%;\n  grid-template-columns: repeat(8, minmax(0, 1fr));\n  gap: 4px;\n  min-width: 0;\n  max-width: calc(8 * var(--sp-run-w) + 7 * 4px);\n}\n\n/* An untouched slot is printed on the cloth, like an empty column. */\n.sp-run {\n  display: flex;\n  box-sizing: border-box;\n  width: 100%;\n  height: var(--sp-run-h);\n  align-items: center;\n  justify-content: center;\n  color: var(--sp-felt-ink-dim);\n  font-size: 13px;\n  background: rgba(0, 0, 0, 0.08);\n  border: 1px dashed rgba(255, 255, 255, 0.18);\n  border-radius: var(--sp-radius);\n}\n\n/* A cleared run's slot holds one cleared card, so it wears the same back as the\n * rest of the deck. `.sp-run` paints the empty-slot well at the same\n * specificity and comes later in the sheet, so the pile restates the back here;\n * the two must stay in step, and that is the reason this one selector repeats\n * the recipe rather than joining the shared list above. */\n.sp-run.sp-run-done {\n  position: relative;\n  background:\n    linear-gradient(135deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%) 0 0 / var(--sp-back-scale, 7px) var(--sp-back-scale, 7px),\n    linear-gradient(315deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%) 0 0 / var(--sp-back-scale, 7px) var(--sp-back-scale, 7px),\n    var(--sp-back-ink, #2f68b0);\n  border: 0.5px solid rgba(0, 0, 0, 0.35);\n  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.16);\n  color: #fdfdfb;\n  font-size: clamp(12px, 46cqw, 22px);\n}\n\n/* Hearts and diamonds keep their red on the back, as a cleared run of that suit\n * would on a real table. The tone is the card face's red, lightened enough to\n * read against the blue back. */\n.sp-run.sp-run-done.sp-red-run {\n  color: #ff8a8a;\n}\n\n/* The completed-run glyph is a share of its own card, so it stays centred and\n * proportional at every pane width. */\n.sp-run {\n  container-type: inline-size;\n}\n\n/* The stock: a real card's footprint at the board's right edge. Rounds stack\n * with a small offset, so the remaining deals read as a pile's depth. */\n.sp-stock {\n  position: relative;\n  flex: none;\n  box-sizing: border-box;\n  width: calc(var(--sp-stock-w) + 4 * max(3px, calc(var(--sp-stock-w) * 0.08)));\n  height: calc(var(--sp-stock-h) + 4 * max(1px, calc(var(--sp-stock-h) * 0.02)));\n  padding: 0;\n  background: transparent;\n  border: 0;\n  border-radius: var(--sp-radius);\n  cursor: pointer;\n}\n\n.sp-stock:disabled {\n  cursor: default;\n}\n\n.sp-stock-back {\n  position: absolute;\n  width: var(--sp-stock-w);\n  height: var(--sp-stock-h);\n}\n\n@media (hover: hover) {\n  .sp-stock:not(:disabled):hover .sp-stock-back:last-of-type {\n    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.3);\n  }\n}\n\n.sp-stock-empty {\n  width: var(--sp-stock-w);\n  height: var(--sp-stock-h);\n  border: 1px dashed rgba(255, 255, 255, 0.2);\n}\n\n/* The hint points at the stock when no card can move: the pile lifts off the\n * cloth with a gold ring, the same ink the hint uses on a column. */\n.sp-stock-hint .sp-stock-back:last-of-type,\n.sp-stock-hint .sp-stock-recycle {\n  box-shadow: 0 0 0 2px #ffd75e, 0 0 14px rgba(255, 215, 94, 0.55);\n}\n\n.sp-stock-hint {\n  animation: sp-pulse 1s ease-in-out infinite;\n}\n\n.sp-stock-recycle {\n  position: absolute;\n  inset: 0;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 18px;\n  border: 1px dashed var(--dsw-alias-border-l3);\n  border-radius: var(--sp-radius);\n}\n\n/* ---- statistics dialog ------------------------------------------------ */\n\n.sp-modal {\n  position: absolute;\n  inset: 0;\n  z-index: 80;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  padding: 16px;\n  background: var(--dsw-alias-bg-mask-1);\n}\n\n.sp-dialog {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  box-sizing: border-box;\n  width: min(280px, 100%);\n  padding: 14px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 0.5px solid var(--dsw-alias-border-l3);\n  border-radius: var(--dsw-radius-md);\n  box-shadow: 0 12px 32px var(--dsw-alias-bg-mask-2);\n}\n\n.sp-dialog-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n}\n\n.sp-dialog-title {\n  font-size: 14px;\n  font-weight: 600;\n}\n\n.sp-dialog-close {\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  font-size: 15px;\n  line-height: 1;\n  background: transparent;\n  border: 0;\n  border-radius: var(--dsw-radius-xs);\n  cursor: pointer;\n}\n\n@media (hover: hover) {\n  .sp-dialog-close:hover {\n    color: var(--dsw-alias-label-primary);\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n\n.sp-dialog-sub {\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n}\n\n.sp-stats {\n  display: flex;\n  flex-direction: column;\n  gap: 1px;\n}\n\n.sp-stats-row {\n  display: flex;\n  gap: 12px;\n  align-items: center;\n  justify-content: space-between;\n  padding: 5px 0;\n  border-bottom: 0.5px solid var(--dsw-alias-border-l1);\n}\n\n.sp-stats-name {\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n}\n\n.sp-stats-value {\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  font-weight: 500;\n}\n\n.sp-dialog-note {\n  margin: 0;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11px;\n  line-height: 1.5;\n}\n\n/* ---- settings --------------------------------------------------------- */\n\n.sp-set-group {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.sp-set-title {\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n  font-weight: 500;\n}\n\n/* A row of swatches, each a small sample of what it selects: the felt swatches\n * paint the table's own gradient, the back swatches the card-back recipe, so a\n * choice is made by eye rather than by name. */\n.sp-set-row {\n  display: grid;\n  grid-template-columns: repeat(4, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.sp-swatch {\n  position: relative;\n  display: flex;\n  align-items: flex-end;\n  justify-content: center;\n  box-sizing: border-box;\n  aspect-ratio: 3 / 4;\n  padding: 3px;\n  overflow: hidden;\n  font: inherit;\n  border: 1.5px solid var(--dsw-alias-border-l2);\n  border-radius: var(--dsw-radius-xs);\n  cursor: pointer;\n}\n\n.sp-swatch:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  outline-offset: 1px;\n}\n\n/* The pick carries a ring and lifts a step, so the current choice is unmistakable\n * against three unselected neighbours. */\n.sp-swatch-on {\n  border-color: var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  box-shadow: 0 0 0 1px var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n}\n\n.sp-swatch-label {\n  overflow: hidden;\n  max-width: 100%;\n  padding: 0 2px;\n  color: #fff;\n  font-size: 9px;\n  line-height: 1.3;\n  text-align: center;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);\n}\n\n/* Felt samples: the same four colour pairs the table defines. */\n.sp-table-swatch-green { background: linear-gradient(160deg, #2e8b63, #237552); }\n.sp-table-swatch-blue { background: linear-gradient(160deg, #2f6fa8, #245a8a); }\n.sp-table-swatch-red { background: linear-gradient(160deg, #a63a50, #8a2c3f); }\n.sp-table-swatch-charcoal { background: linear-gradient(160deg, #5a5d63, #474a50); }\n\n/* Back samples: the shared card-back recipe in each colour. */\n.sp-back-swatch-classic,\n.sp-back-swatch-ruby,\n.sp-back-swatch-violet,\n.sp-back-swatch-midnight {\n  background-image:\n    linear-gradient(135deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%),\n    linear-gradient(315deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%);\n  background-size: 7px 7px, 7px 7px;\n}\n\n.sp-back-swatch-classic { background-color: #2f68b0; }\n.sp-back-swatch-ruby { background-color: #b03050; }\n.sp-back-swatch-violet { background-color: #6444a0; }\n.sp-back-swatch-midnight { background-color: #33415c; }\n\n/* ---- result overlay --------------------------------------------------- */\n\n/* One card stands over the board at either end of a game: the win's spade on\n * accent ink, or the dead end's cross on the warning ink. */\n.sp-win {\n  position: absolute;\n  inset: 0;\n  z-index: 70;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  padding: 16px;\n  background: var(--dsw-alias-bg-mask-1);\n}\n\n/* The fireworks canvas fills the overlay under the result card: the display\n * plays behind the card rather than over it, so scores stay readable. */\n.sp-fireworks {\n  position: absolute;\n  inset: 0;\n  z-index: 0;\n  display: block;\n  width: 100%;\n  height: 100%;\n  pointer-events: none;\n}\n\n.sp-result-card {\n  position: relative;\n  z-index: 1;\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  align-items: center;\n  box-sizing: border-box;\n  width: min(260px, 100%);\n  padding: 20px 16px;\n  text-align: center;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 0.5px solid var(--dsw-alias-border-l3);\n  border-radius: var(--dsw-radius-lg);\n  box-shadow: 0 12px 32px var(--dsw-alias-bg-mask-2);\n}\n\n.sp-result-mark {\n  color: var(--dsw-alias-state-success-primary);\n  font-size: 30px;\n  line-height: 1;\n}\n\n.sp-result-title {\n  font-size: 15px;\n  font-weight: 600;\n}\n\n.sp-result-note {\n  margin: 0;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sp-result-body {\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n}\n\n.sp-result-btn {\n  margin-top: 4px;\n  padding: 6px 16px;\n  color: var(--dsw-alias-label-primary-foreground);\n  font: inherit;\n  font-size: 12px;\n  background: var(--dsw-alias-button-primary-fill);\n  border: 0;\n  border-radius: var(--dsw-radius-sm);\n  cursor: pointer;\n}\n\n/* A dead end reads in the warning ink, so it never looks like a win. */\n.sp-win-lost .sp-result-mark {\n  color: var(--dsw-alias-state-warn-primary);\n}\n\n/* ---- sidebar foot ----------------------------------------------------- */\n\n.sp-foot-action {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  box-sizing: border-box;\n  width: 100%;\n  padding: 6px 8px;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  background: transparent;\n  border: 0.5px solid transparent;\n  border-radius: var(--dsw-radius-sm);\n  cursor: pointer;\n}\n\n@media (hover: hover) {\n  .sp-foot-action:hover {\n    color: var(--dsw-alias-label-primary);\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n\n.sp-foot-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n"
+    const DICTS = {"zh":{"meta.title":"蜘蛛纸牌","meta.description":"在右侧边栏里玩经典蜘蛛纸牌：单色、双色、四色三档难度，五次发牌，撤销与重做，提示，音效，以及翻牌与收牌连击计分。进行中的牌局、外观选择和每档难度的成绩都保存在本机浏览器中。点侧栏底部的黑桃按钮或侧栏引导页即可打开。","title":"蜘蛛纸牌","button.label":"纸牌","button.tooltip":"玩蜘蛛纸牌","guide.title":"蜘蛛纸牌","guide.description":"发 104 张牌，收齐八组顺序牌","difficulty":"难度","difficulty.one-suit":"单色","difficulty.two-suits":"双色","difficulty.four-suits":"四色","score":"得分","combo":"连击","score.rule":"从 0 分起。翻开暗牌 +10、收齐一组 +100，均乘以当前连击倍率；连续有进展的移动让倍率 +1，没有进展的移动或发牌会清空连击。","moves":"步数","time":"用时","runs":"已收","newGame":"新游戏","undo":"撤销","redo":"重做","hint":"提示","sound.on":"打开音效","sound.off":"关闭音效","deal":"发牌","dealCount":"剩余 {n} 次发牌","stats":"统计","close":"关闭","card.back":"背面朝上的牌","stats.played":"已玩局数","stats.won":"胜局","stats.rate":"胜率","stats.bestScore":"最高分","stats.bestCombo":"最高连击","stats.bestTime":"最快用时","stats.bestMoves":"最少步数","stats.local":"仅保存在本机。","refuse.same":"这列已经放着了","refuse.unmovable":"只有同花色连续递减的牌才能移动","refuse.fit":"这张牌不能放在那里","refuse.faceDown":"背面朝上的牌不能移动","refuse.stockEmpty":"已经没有牌可发了","refuse.stockColumn":"有空列时不能发牌","refuse.finished":"本局已结束，请开新局","refuse.lost":"没有可走的牌也没有牌可发，请开新局","refuse.noTarget":"没有可以放下的列","hint.none":"没有可走的牌，也没有牌可发了","hint.clear":"收齐这组牌","hint.reveal":"翻开暗牌，继续连击","hint.setupClear":"先走这步，为收牌铺路","hint.setupReveal":"先走这步，为翻牌铺路","hint.fill":"先补上空列，才能发牌","hint.build":"先整理牌列，再继续推进","hint.stuck":"没找到能推进的走法，可以撤销或开新局","hint.deal":"没有更好的走法了，发一轮牌吧","win.title":"八组牌全部收齐","win.again":"再来一局","lose.title":"没有可走的棋了","lose.note":"牌堆已发完，也没有可以移动的牌。","lose.again":"开新局","settings":"设置","settings.table":"桌面","settings.back":"牌背","settings.local":"仅保存在本机。","table.green":"绿色","table.blue":"蓝色","table.red":"红色","table.charcoal":"炭黑","back.classic":"经典蓝","back.ruby":"宝石红","back.violet":"紫罗兰","back.midnight":"午夜蓝","meta.detail":"docs/DETAIL.zh.md"},"en":{"meta.title":"Spider Solitaire","meta.description":"Plays classic Spider Solitaire in the right Sidebar: one, two or four suits, five stock deals, undo and redo, hints, sound, and combo scoring for reveals and cleared runs. The running game, your appearance choices and each difficulty record stay in this browser. Open it from the spade button at the sidebar foot, or from the Sidebar guide.","title":"Spider Solitaire","button.label":"Spider","button.tooltip":"Play Spider Solitaire","guide.title":"Spider Solitaire","guide.description":"Deal out 104 cards and clear all eight runs","difficulty":"Deal","difficulty.one-suit":"1 suit","difficulty.two-suits":"2 suits","difficulty.four-suits":"4 suits","score":"Score","combo":"Combo","score.rule":"Start at 0. A revealed card scores 10 and a cleared run scores 100, both times the combo multiplier. Each move that reveals a card or clears a run raises the multiplier by 1; a move with no progress or a stock deal resets the combo.","moves":"Moves","time":"Time","runs":"Runs","newGame":"New game","undo":"Undo","redo":"Redo","hint":"Hint","sound.on":"Turn sound on","sound.off":"Turn sound off","deal":"Deal a row","dealCount":"{n} deals left","stats":"Statistics","close":"Close","card.back":"Face-down card","stats.played":"Games played","stats.won":"Games won","stats.rate":"Win rate","stats.bestScore":"Best score","stats.bestCombo":"Best combo","stats.bestTime":"Best time","stats.bestMoves":"Fewest moves","stats.local":"Saved on this device only.","refuse.same":"That column already holds the run","refuse.unmovable":"Only a descending same-suit run can move","refuse.fit":"That card does not fit there","refuse.faceDown":"Face-down cards cannot move","refuse.stockEmpty":"No deals left","refuse.stockColumn":"Fill every empty column before dealing","refuse.finished":"The game is over — start a new one","refuse.lost":"No move and no deals left — start a new game","refuse.noTarget":"No column accepts this run","hint.none":"No move and no deals left","hint.clear":"Clear this run","hint.reveal":"Reveal a card and keep the combo","hint.setupClear":"Set up the next run clear","hint.setupReveal":"Set up the next reveal","hint.fill":"Fill the empty column before dealing","hint.build":"Tidy the columns before pushing on","hint.stuck":"No progress found — undo or start a new game","hint.deal":"No better move — deal a row","win.title":"All eight runs cleared","win.again":"Play again","lose.title":"No moves left","lose.note":"The stock is empty and no card can move.","lose.again":"New game","settings":"Settings","settings.table":"Table","settings.back":"Card back","settings.local":"Saved on this device only.","table.green":"Green","table.blue":"Blue","table.red":"Red","table.charcoal":"Charcoal","back.classic":"Classic","back.ruby":"Ruby","back.violet":"Violet","back.midnight":"Midnight","meta.detail":"docs/DETAIL.md"}}
+    const CSS = "/* Spider Solitaire board.\n *\n * Surface, ink and borders come from the host's `--dsw-alias-*` tokens so the\n * pane reads correctly in both themes. A card face is artwork: it keeps one\n * white sheet and fixed black/red pips in either theme, the way a physical card\n * does on a dark table.\n *\n * Card width and every card's `top` are computed by the board from its own\n * measured size, so the ten columns fit a narrow docked pane and a wide float\n * alike and a tall column compresses its faces instead of overflowing.\n */\n\n.sp-root {\n  --sp-gap: 6px;\n  --sp-radius: 7px;\n  /* The felt's own palette, so the table reads as a card table rather than as a\n   * panel: a deep green cloth, a darker rim where the cloth meets the rail, and\n   * the woven texture laid over both. */\n  --sp-felt: #2e8b63;\n  --sp-felt-deep: #237552;\n  --sp-felt-rim: #1a5c40;\n  --sp-felt-ink: rgba(255, 255, 255, 0.82);\n  --sp-felt-ink-dim: rgba(255, 255, 255, 0.55);\n  position: relative;\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  box-sizing: border-box;\n  min-width: 0;\n  min-height: 0;\n  height: 100%;\n  padding: 10px 12px 12px;\n  color: var(--dsw-alias-label-primary);\n  font-family: var(--dsw-font-family);\n  font-size: 13px;\n  background: var(--dsw-alias-bg-base);\n}\n\n/* ---- table ------------------------------------------------------------ */\n\n/* The table is the cloth itself: a deep green that vignettes toward the rail,\n * with a fine weave over it and a hairline highlight where the cloth is stitched\n * in. It wraps the felt, the stock and the cleared-run row, so everything the\n * player touches sits on one surface. */\n.sp-table {\n  position: relative;\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  box-sizing: border-box;\n  min-width: 0;\n  min-height: 0;\n  padding: 10px 10px 8px;\n  overflow: hidden;\n  background-color: var(--sp-felt);\n  /* Two woven passes at a hairline scale give felt's grain without a texture\n   * image, and the radial vignette darkens the rail end where the eye rests. */\n  background-image:\n    repeating-linear-gradient(45deg, rgba(255, 255, 255, 0.022) 0 1px, transparent 1px 3px),\n    repeating-linear-gradient(-45deg, rgba(0, 0, 0, 0.05) 0 1px, transparent 1px 3px),\n    radial-gradient(120% 90% at 50% 0%, rgba(255, 255, 255, 0.07) 0%, transparent 55%),\n    radial-gradient(140% 120% at 50% 115%, var(--sp-felt-rim) 0%, transparent 62%);\n  border: 1px solid var(--sp-felt-rim);\n  border-radius: 14px;\n  box-shadow:\n    inset 0 1px 0 rgba(255, 255, 255, 0.1),\n    inset 0 -18px 30px -18px rgba(0, 0, 0, 0.55),\n    0 2px 10px rgba(0, 0, 0, 0.22);\n}\n\n/* A stitched hairline just inside the rail, on the light-and-dark pair the\n * host's own surfaces use so the seam reads in both themes. */\n.sp-table::before {\n  content: '';\n  position: absolute;\n  inset: 6px;\n  border: 1px solid rgba(255, 255, 255, 0.09);\n  border-radius: 9px;\n  pointer-events: none;\n}\n\n/* The table's contents sit above the weave. */\n.sp-table > * {\n  position: relative;\n}\n\n/* ---- felt colours ----------------------------------------------------- */\n\n/* The felt is four variables, so a colour choice replaces the cloth without\n * touching the weave, the vignette, or anything drawn on it. Each palette keeps\n * the same relationship the default green has: a lit cloth, a deeper body a\n * step down, and a dark rail where it meets the table's edge. */\n.sp-table.sp-felt-blue {\n  --sp-felt: #2f6fa8;\n  --sp-felt-deep: #245a8a;\n  --sp-felt-rim: #1a4670;\n}\n\n.sp-table.sp-felt-red {\n  --sp-felt: #a63a50;\n  --sp-felt-deep: #8a2c3f;\n  --sp-felt-rim: #6b2233;\n}\n\n.sp-table.sp-felt-charcoal {\n  --sp-felt: #5a5d63;\n  --sp-felt-deep: #474a50;\n  --sp-felt-rim: #3a3d43;\n}\n\n/* ---- card-back colours ------------------------------------------------ */\n\n/* The back choice sets the ink and weave scale the shared card-back recipe\n * reads, so every back — tableau, stock, flight, cleared pile — repaints at\n * once and no two can drift apart. */\n.sp-table.sp-backs-classic {\n  --sp-back-ink: #2f68b0;\n  --sp-back-scale: 7px;\n}\n\n.sp-table.sp-backs-ruby {\n  --sp-back-ink: #b03050;\n  --sp-back-scale: 7px;\n}\n\n.sp-table.sp-backs-violet {\n  --sp-back-ink: #6444a0;\n  --sp-back-scale: 8px;\n}\n\n.sp-table.sp-backs-midnight {\n  --sp-back-ink: #33415c;\n  --sp-back-scale: 6px;\n}\n\n/* ---- head ------------------------------------------------------------- */\n\n.sp-head {\n  position: relative;\n  z-index: 20;\n  display: flex;\n  flex: 0 0 auto;\n  flex-direction: column;\n  gap: 8px;\n  padding-bottom: 10px;\n  border-bottom: 0.5px solid var(--dsw-alias-border-l1);\n  margin-bottom: 10px;\n}\n\n.sp-title-row {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n}\n\n.sp-title-group {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  min-width: 0;\n}\n\n.sp-title {\n  overflow: hidden;\n  font-size: 14px;\n  font-weight: 600;\n  line-height: 1.3;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.sp-badge {\n  flex: none;\n  padding: 1px 7px;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n  line-height: 1.6;\n  background: var(--dsw-alias-bg-layer-2);\n  border: 0.5px solid var(--dsw-alias-border-l2);\n  border-radius: 999px;\n}\n\n.sp-head-actions {\n  display: flex;\n  flex: none;\n  gap: 4px;\n  align-items: center;\n}\n\n.sp-icon-btn {\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  width: 26px;\n  height: 26px;\n  padding: 0;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  font-size: 14px;\n  line-height: 1;\n  background: transparent;\n  border: 0.5px solid transparent;\n  border-radius: var(--dsw-radius-xs);\n  cursor: pointer;\n}\n\n@media (hover: hover) {\n  .sp-icon-btn:hover {\n    color: var(--dsw-alias-label-primary);\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n\n.sp-icon-btn:focus-visible,\n.sp-tool:focus-visible,\n.sp-stock:focus-visible,\n.sp-menu-item:focus-visible,\n.sp-result-btn:focus-visible,\n.sp-dialog-close:focus-visible,\n.sp-foot-action:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  outline-offset: 1px;\n}\n\n.sp-icon-on {\n  color: var(--dsw-alias-label-primary);\n  background: var(--dsw-alias-interactive-bg-active);\n}\n\n.sp-meta {\n  position: relative;\n  display: flex;\n  gap: 14px;\n  align-items: baseline;\n  flex-wrap: wrap;\n  row-gap: 2px;\n}\n\n.sp-meta-item {\n  display: flex;\n  gap: 4px;\n  align-items: baseline;\n  min-width: 0;\n}\n\n.sp-meta-label {\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11px;\n}\n\n.sp-meta-value {\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  font-weight: 500;\n}\n\n/* The score anchors two short-lived signals: the combo pill that appears once\n * the multiplier has stacked, and the points the last move earned. The pill\n * sits in the score row; the gain floats at the row's empty right end, out of\n * the way of the move and clock counters. */\n.sp-meta-score {\n  flex: none;\n}\n\n.sp-combo {\n  flex: none;\n  padding: 0 5px;\n  color: var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  font-size: 10px;\n  font-variant-numeric: tabular-nums;\n  font-weight: 600;\n  line-height: 1.65;\n  white-space: nowrap;\n  background: var(--dsw-alias-interactive-bg-active);\n  border: 0.5px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  border-radius: 999px;\n}\n\n.sp-gain {\n  position: absolute;\n  top: 50%;\n  right: 0;\n  color: var(--dsw-alias-state-success-primary);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n  font-weight: 600;\n  line-height: 1;\n  white-space: nowrap;\n  pointer-events: none;\n  animation: sp-gain-rise 1.2s ease-out both;\n}\n\n@keyframes sp-gain-rise {\n  0% {\n    opacity: 0;\n    transform: translateY(-20%);\n  }\n\n  18% {\n    opacity: 1;\n    transform: translateY(-50%);\n  }\n\n  100% {\n    opacity: 0;\n    transform: translateY(-130%);\n  }\n}\n\n@media (prefers-reduced-motion: reduce) {\n  .sp-gain {\n    animation: none;\n    transform: translateY(-50%);\n  }\n}\n\n/* The tool row: four square buttons on one baseline, then the status line. The\n * buttons share a 30px box, a 1px inset highlight and a soft shadow, so the row\n * reads as a set of controls rather than as loosely spaced glyphs. */\n.sp-tools {\n  display: flex;\n  gap: 6px;\n  align-items: center;\n}\n\n.sp-tool {\n  display: inline-flex;\n  flex: none;\n  align-items: center;\n  justify-content: center;\n  box-sizing: border-box;\n  width: 30px;\n  height: 30px;\n  padding: 0;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 0.5px solid var(--dsw-alias-border-l3);\n  border-radius: var(--dsw-radius-sm);\n  box-shadow: 0 1px 2px var(--dsw-alias-bg-mask-2), inset 0 1px 0 rgba(255, 255, 255, 0.5);\n  cursor: pointer;\n  transition: color 0.12s ease, background-color 0.12s ease, border-color 0.12s ease, transform 0.08s ease;\n}\n\n@media (hover: hover) {\n  .sp-tool:not(:disabled):hover {\n    color: var(--dsw-alias-label-primary);\n    background: var(--dsw-alias-interactive-bg-hover-solid);\n    border-color: var(--dsw-alias-border-l4);\n  }\n}\n\n/* A press sinks the button a fraction, so the click has physical feedback. */\n.sp-tool:not(:disabled):active {\n  background: var(--dsw-alias-interactive-bg-active);\n  box-shadow: inset 0 1px 2px var(--dsw-alias-bg-mask-2);\n  transform: translateY(0.5px);\n}\n\n.sp-tool:disabled {\n  color: var(--dsw-alias-label-dimmed);\n  background: transparent;\n  border-color: var(--dsw-alias-border-l1);\n  box-shadow: none;\n  cursor: default;\n}\n\n/* A toggle in its on state: the accent border and ink say \"this is active\". */\n.sp-tool-on,\n.sp-tool-on:not(:disabled):hover {\n  color: var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  background: var(--dsw-alias-interactive-bg-active);\n  border-color: var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n}\n\n.sp-tool svg {\n  display: block;\n}\n\n/* The New game button is the row's primary action: the same square as the icon\n * tools beside it, filled with the primary ink so it is found at a glance. Its\n * name lives in the accessible label and the tooltip. */\n.sp-new {\n  display: inline-flex;\n  flex: none;\n  align-items: center;\n  justify-content: center;\n  box-sizing: border-box;\n  width: 30px;\n  height: 30px;\n  padding: 0;\n  color: var(--dsw-alias-label-primary-foreground);\n  font: inherit;\n  background: var(--dsw-alias-button-primary-fill);\n  border: 0.5px solid transparent;\n  border-radius: var(--dsw-radius-sm);\n  box-shadow: 0 1px 2px var(--dsw-alias-bg-mask-2);\n  cursor: pointer;\n  transition: background-color 0.12s ease, transform 0.08s ease;\n}\n\n@media (hover: hover) {\n  .sp-new:hover {\n    background: var(--dsw-alias-button-primary-hover);\n  }\n}\n\n.sp-new:active {\n  transform: translateY(0.5px);\n}\n\n.sp-new:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  outline-offset: 1px;\n}\n\n.sp-new svg {\n  display: block;\n}\n\n/* A hairline separates the primary action from the icon tools beside it. */\n.sp-tools-sep {\n  flex: none;\n  width: 1px;\n  height: 18px;\n  margin: 0 2px;\n  background: var(--dsw-alias-border-l2);\n}\n\n/* The status line takes the row's remaining width and never pushes the buttons. */\n.sp-tools-gap {\n  flex: 1;\n  min-width: 0;\n}\n\n.sp-status {\n  overflow: hidden;\n  color: var(--dsw-alias-state-warn-label);\n  font-size: 11px;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n/* The new-game menu drops under the header's actions. */\n.sp-menu {\n  position: absolute;\n  top: 28px;\n  right: 0;\n  z-index: 40;\n  display: flex;\n  flex-direction: column;\n  gap: 2px;\n  min-width: 180px;\n  padding: 6px;\n  background: var(--dsw-alias-bg-overlay);\n  border: 0.5px solid var(--dsw-alias-border-l2);\n  border-radius: var(--dsw-radius-sm);\n  box-shadow: 0 8px 24px var(--dsw-alias-bg-mask-2);\n}\n\n.sp-menu-head {\n  padding: 4px 8px 6px;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11px;\n}\n\n.sp-menu-item {\n  display: flex;\n  gap: 12px;\n  align-items: center;\n  justify-content: space-between;\n  padding: 6px 8px;\n  color: var(--dsw-alias-label-primary);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  background: transparent;\n  border: 0;\n  border-radius: var(--dsw-radius-xs);\n  cursor: pointer;\n}\n\n@media (hover: hover) {\n  .sp-menu-item:hover {\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n\n.sp-menu-on {\n  background: var(--dsw-alias-interactive-bg-active);\n}\n\n.sp-menu-suits {\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n}\n\n/* ---- board ------------------------------------------------------------ */\n\n/* The tableau takes the remaining height; each column is a positioned box whose\n * cards carry explicit tops, and the columns sit flush with the pane's edges. */\n.sp-board {\n  position: relative;\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow: hidden;\n  touch-action: none;\n}\n\n.sp-tableau {\n  display: grid;\n  grid-template-columns: repeat(10, minmax(0, 1fr));\n  gap: var(--sp-gap);\n  height: 100%;\n}\n\n.sp-col {\n  position: relative;\n  min-width: 0;\n  height: 100%;\n  border-radius: var(--sp-radius);\n}\n\n/* An empty column is a slot printed on the cloth: a shaded well rather than a\n * theme border, so it reads as part of the table at every theme. */\n.sp-col-empty::before {\n  content: '';\n  position: absolute;\n  top: 0;\n  left: 0;\n  box-sizing: border-box;\n  width: 100%;\n  aspect-ratio: 5 / 7;\n  background: rgba(0, 0, 0, 0.1);\n  border: 1px dashed rgba(255, 255, 255, 0.2);\n  border-radius: var(--sp-radius);\n}\n\n/* The drop target lifts out of the cloth: a lighter well with a bright rim. */\n.sp-col-drop::before {\n  content: '';\n  position: absolute;\n  top: -2px;\n  left: -2px;\n  z-index: 0;\n  box-sizing: border-box;\n  width: calc(100% + 4px);\n  aspect-ratio: 5 / 7;\n  background: rgba(255, 255, 255, 0.16);\n  border: 1.5px solid rgba(255, 255, 255, 0.75);\n  border-radius: calc(var(--sp-radius) + 2px);\n  box-shadow: 0 0 12px rgba(255, 255, 255, 0.18);\n}\n\n.sp-col-hint::after {\n  content: '';\n  position: absolute;\n  top: -3px;\n  left: -3px;\n  width: calc(100% + 6px);\n  height: calc(100% + 6px);\n  border: 1.5px solid #ffd75e;\n  border-radius: calc(var(--sp-radius) + 3px);\n  box-shadow: 0 0 10px rgba(255, 215, 94, 0.35);\n  pointer-events: none;\n  animation: sp-pulse 1s ease-in-out infinite;\n}\n\n@keyframes sp-pulse {\n  0%, 100% { opacity: 0.2; }\n  50% { opacity: 0.85; }\n}\n\n/* ---- deal flight ------------------------------------------------------ */\n\n/* The flying cards sit above the tableau on their own layer, which takes no\n * clicks: a stray press mid-flight must reach the real cards underneath. The\n * layer is the felt's child, so the coordinates measured for each flight are\n * the ones used to place it. */\n.sp-fly-layer {\n  position: absolute;\n  inset: 0;\n  z-index: 55;\n  pointer-events: none;\n}\n\n.sp-fly {\n  position: absolute;\n  top: 0;\n  left: 0;\n  width: var(--sp-fly-w);\n  height: var(--sp-fly-h);\n  /* In flight the card is lifted off the table, so it carries the one shadow a\n   * back does not: the shared recipe supplies the rest. */\n  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.3);\n  transform-origin: top left;\n  transition-property: transform;\n  transition-timing-function: cubic-bezier(0.32, 0.72, 0.24, 1);\n  will-change: transform;\n}\n\n/* A landed card is a touch flatter, so the eye reads it as settled rather than\n * still hovering over the pile. */\n.sp-fly-arrived {\n  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);\n}\n\n/* ---- cards ------------------------------------------------------------ */\n\n/* Every size on a face is a share of the card itself, in `cq` units of the\n * card's own container: a 24px card in a narrow dock and a 56px card in a wide\n * float both keep a legible corner and a centred pip instead of spilling the\n * same fixed 10px glyph over a small face. */\n.sp-card {\n  position: absolute;\n  left: 0;\n  container-type: size;\n  box-sizing: border-box;\n  width: 100%;\n  aspect-ratio: 5 / 7;\n  margin: 0;\n  overflow: hidden;\n  color: #1b1b1f;\n  font-family: var(--dsw-font-family);\n  background: #fdfdfb;\n  border: 0.5px solid rgba(0, 0, 0, 0.24);\n  border-radius: var(--sp-radius);\n  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.16);\n  user-select: none;\n  -webkit-user-select: none;\n}\n\n.sp-red {\n  color: #c8102e;\n}\n\n/* The corner reads rank and suit side by side, not stacked: a covered card may\n * show only its top strip, and one row of large lettering fits in that strip\n * where a stacked rank-over-suit would push the suit out of sight. */\n.sp-corner {\n  position: absolute;\n  top: 2px;\n  left: 3px;\n  display: flex;\n  flex-direction: row;\n  gap: 1px;\n  align-items: baseline;\n  font-size: clamp(11px, 40cqw, 19px);\n  font-weight: 650;\n  letter-spacing: -0.02em;\n  line-height: 1;\n}\n\n/* The bottom index mirrors the top one: the same rank and suit, rotated to face\n * the other way. It is anchored to the bottom-right corner by right/bottom, and\n * its width is its content, so the corner it measures from is stable on every\n * card width — a shrinking flex box would drag its `left` back toward the top\n * index on the narrowest faces. */\n.sp-corner-br {\n  top: auto;\n  right: 3px;\n  bottom: 2px;\n  left: auto;\n  width: max-content;\n  flex-direction: row-reverse;\n  transform: rotate(180deg);\n}\n\n.sp-suit {\n  font-size: clamp(9px, 34cqw, 16px);\n  line-height: 1;\n}\n\n/* The centre pip sits in the middle of the face, clear of both corner indexes:\n * without its own positioning it would fall into the top-left corner and read\n * as a second suit glyph beside the rank. */\n.sp-pip {\n  position: absolute;\n  top: 50%;\n  left: 50%;\n  font-size: clamp(9px, 44cqw, 28px);\n  line-height: 1;\n  opacity: 0.9;\n  transform: translate(-50%, -50%);\n}\n\n/* On the narrowest docked panes a card is about 19px wide and the two index\n * rows plus a centre pip cannot all fit. The pip steps aside there, and the\n * mirrored bottom index follows on faces too small to hold it at its corner:\n * the top index alone still names the card, and a squeezed second glyph only\n * muddles the face. */\n@container (max-width: 26px) {\n  .sp-pip {\n    display: none;\n  }\n}\n\n@container (max-width: 22px) {\n  .sp-corner-br {\n    display: none;\n  }\n}\n\n/* A selected run reads on the strip each card leaves uncovered, not on its\n * outline: the cards stack, so an outline sits under the next card and only the\n * bottom of the pile would show it. Each selected card therefore gains a tinted\n * face and a bar along its top edge, which is exactly the part the player sees. */\n.sp-card-selected {\n  background: #f2fbf4;\n}\n\n.sp-card-selected::after {\n  content: '';\n  position: absolute;\n  top: 0;\n  right: 0;\n  left: 0;\n  height: 3px;\n  background: var(--dsw-alias-state-success-primary);\n  border-radius: 2px 2px 0 0;\n  pointer-events: none;\n}\n\n/* A dark theme keeps the same signal: the tint goes deeper instead of lighter. */\nbody[data-ds-dark-theme] .sp-card-selected {\n  background: #e8f6ec;\n}\n\n/* The pile's last card owns its full outline, so the selection also reads as a\n * closed shape at the end of the run. */\n.sp-card-selected.sp-card-selected-last {\n  box-shadow: 0 0 0 2px var(--dsw-alias-state-success-primary), 0 2px 6px rgba(0, 0, 0, 0.22);\n}\n\n.sp-card-lifted {\n  box-shadow: 0 10px 22px rgba(0, 0, 0, 0.34);\n  cursor: grabbing;\n  will-change: transform;\n}\n\n.sp-card:not(.sp-back) {\n  cursor: grab;\n}\n\n/* A back is a blue sheet with a hairline inset, drawn from the same corner\n * radius as a face so a dealt stack reads as one pile. */\n/* ---- card backs ------------------------------------------------------- */\n\n/* One card-back recipe for every place a back is drawn: a face-down card in a\n * column, a card in the stock, a card in flight, and a cleared run's slot. The\n * pattern, radius, rim and shadow are declared once here so no pile looks like a\n * different deck from the row beside it. Only elevation differs, and the layer\n * that needs it adds a shadow of its own. */\n.sp-back,\n.sp-stock-back,\n.sp-fly {\n  box-sizing: border-box;\n  /* The colour and the weave's scale are variables so a card-back choice\n   * repaints every back at once; the two gradients keep the cloth's weave. */\n  background:\n    linear-gradient(135deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%) 0 0 / var(--sp-back-scale, 7px) var(--sp-back-scale, 7px),\n    linear-gradient(315deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%) 0 0 / var(--sp-back-scale, 7px) var(--sp-back-scale, 7px),\n    var(--sp-back-ink, #2f68b0);\n  border: 0.5px solid rgba(0, 0, 0, 0.35);\n  border-radius: var(--sp-radius);\n  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.16);\n}\n\n/* The hairline inset every back carries, drawn with a pseudo-element so a stock\n * card and a tableau card cannot drift apart: all get the same ring at the same\n * inset. */\n.sp-back::before,\n.sp-stock-back::before,\n.sp-fly::before,\n.sp-run-done::before {\n  content: '';\n  position: absolute;\n  inset: 2px;\n  border: 1px solid rgba(255, 255, 255, 0.28);\n  border-radius: calc(var(--sp-radius) - 2px);\n  pointer-events: none;\n}\n\n/* A narrow docked pane leaves a 24px card, so the strip a covered card shows is\n * the card's own top edge: a soft shadow above each face-up card separates the\n * piles and marks where one card ends and the next begins. */\n.sp-card[data-rank] {\n  box-shadow: 0 -1px 0 rgba(0, 0, 0, 0.18), 0 1px 1px rgba(0, 0, 0, 0.16);\n}\n\n/* ---- cleared runs and the stock -------------------------------------- */\n\n/* The foot is one row: the eight cleared-run slots at the left, the stock a\n * short step in from the right edge, so the row reads as one table rather than\n * a pile stranded in the corner. Both piles draw at the tableau's card size;\n * on a pane too narrow to fit eight cards plus the stock, the slots give way\n * first so the stock keeps its full card width. */\n.sp-foot {\n  display: flex;\n  flex: 0 0 auto;\n  gap: 10px;\n  align-items: flex-end;\n  justify-content: space-between;\n  min-width: 0;\n  padding-top: 8px;\n  padding-right: 4px;\n}\n\n/* The cleared runs stack their progress label under the eight slots, so the\n * slots use the row's full width and all eight sit at card width. */\n.sp-run-area {\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  gap: 4px;\n  align-items: flex-start;\n  min-width: 0;\n}\n\n.sp-run-label {\n  flex: none;\n  color: var(--sp-felt-ink-dim);\n  font-size: 11px;\n  font-variant-numeric: tabular-nums;\n  line-height: 1;\n}\n\n/* Eight slots at one card's width each, so a cleared run draws as the card it\n * cleared. Each column takes an equal share of the row, capped at a card's\n * width: the slots sit at card size whenever the pane holds them, and shrink\n * together — never into the stock — when it does not. The cap subtracts the\n * row's own gaps, so all eight land on card width at once. */\n.sp-foundation {\n  display: grid;\n  flex: 1 1 auto;\n  align-self: stretch;\n  width: 100%;\n  grid-template-columns: repeat(8, minmax(0, 1fr));\n  gap: 4px;\n  min-width: 0;\n  max-width: calc(8 * var(--sp-run-w) + 7 * 4px);\n}\n\n/* An untouched slot is printed on the cloth, like an empty column. */\n.sp-run {\n  display: flex;\n  box-sizing: border-box;\n  width: 100%;\n  height: var(--sp-run-h);\n  align-items: center;\n  justify-content: center;\n  color: var(--sp-felt-ink-dim);\n  font-size: 13px;\n  background: rgba(0, 0, 0, 0.08);\n  border: 1px dashed rgba(255, 255, 255, 0.18);\n  border-radius: var(--sp-radius);\n}\n\n/* A cleared run's slot holds one cleared card, so it wears the same back as the\n * rest of the deck. `.sp-run` paints the empty-slot well at the same\n * specificity and comes later in the sheet, so the pile restates the back here;\n * the two must stay in step, and that is the reason this one selector repeats\n * the recipe rather than joining the shared list above. */\n.sp-run.sp-run-done {\n  position: relative;\n  background:\n    linear-gradient(135deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%) 0 0 / var(--sp-back-scale, 7px) var(--sp-back-scale, 7px),\n    linear-gradient(315deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%) 0 0 / var(--sp-back-scale, 7px) var(--sp-back-scale, 7px),\n    var(--sp-back-ink, #2f68b0);\n  border: 0.5px solid rgba(0, 0, 0, 0.35);\n  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.16);\n  color: #fdfdfb;\n  font-size: clamp(12px, 46cqw, 22px);\n}\n\n/* Hearts and diamonds keep their red on the back, as a cleared run of that suit\n * would on a real table. The tone is the card face's red, lightened enough to\n * read against the blue back. */\n.sp-run.sp-run-done.sp-red-run {\n  color: #ff8a8a;\n}\n\n/* The completed-run glyph is a share of its own card, so it stays centred and\n * proportional at every pane width. */\n.sp-run {\n  container-type: inline-size;\n}\n\n/* The stock: a real card's footprint at the board's right edge. Rounds stack\n * with a small offset, so the remaining deals read as a pile's depth. */\n.sp-stock {\n  position: relative;\n  flex: none;\n  box-sizing: border-box;\n  width: calc(var(--sp-stock-w) + 4 * max(3px, calc(var(--sp-stock-w) * 0.08)));\n  height: calc(var(--sp-stock-h) + 4 * max(1px, calc(var(--sp-stock-h) * 0.02)));\n  padding: 0;\n  background: transparent;\n  border: 0;\n  border-radius: var(--sp-radius);\n  cursor: pointer;\n}\n\n.sp-stock:disabled {\n  cursor: default;\n}\n\n.sp-stock-back {\n  position: absolute;\n  width: var(--sp-stock-w);\n  height: var(--sp-stock-h);\n}\n\n@media (hover: hover) {\n  .sp-stock:not(:disabled):hover .sp-stock-back:last-of-type {\n    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.3);\n  }\n}\n\n.sp-stock-empty {\n  width: var(--sp-stock-w);\n  height: var(--sp-stock-h);\n  border: 1px dashed rgba(255, 255, 255, 0.2);\n}\n\n/* The hint points at the stock when no card can move: the pile lifts off the\n * cloth with a gold ring, the same ink the hint uses on a column. */\n.sp-stock-hint .sp-stock-back:last-of-type,\n.sp-stock-hint .sp-stock-recycle {\n  box-shadow: 0 0 0 2px #ffd75e, 0 0 14px rgba(255, 215, 94, 0.55);\n}\n\n.sp-stock-hint {\n  animation: sp-pulse 1s ease-in-out infinite;\n}\n\n.sp-stock-recycle {\n  position: absolute;\n  inset: 0;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 18px;\n  border: 1px dashed var(--dsw-alias-border-l3);\n  border-radius: var(--sp-radius);\n}\n\n/* ---- statistics dialog ------------------------------------------------ */\n\n.sp-modal {\n  position: absolute;\n  inset: 0;\n  z-index: 80;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  padding: 16px;\n  background: var(--dsw-alias-bg-mask-1);\n}\n\n.sp-dialog {\n  display: flex;\n  flex-direction: column;\n  gap: 10px;\n  box-sizing: border-box;\n  width: min(280px, 100%);\n  padding: 14px;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 0.5px solid var(--dsw-alias-border-l3);\n  border-radius: var(--dsw-radius-md);\n  box-shadow: 0 12px 32px var(--dsw-alias-bg-mask-2);\n}\n\n.sp-dialog-head {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n}\n\n.sp-dialog-title {\n  font-size: 14px;\n  font-weight: 600;\n}\n\n.sp-dialog-close {\n  width: 22px;\n  height: 22px;\n  padding: 0;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  font-size: 15px;\n  line-height: 1;\n  background: transparent;\n  border: 0;\n  border-radius: var(--dsw-radius-xs);\n  cursor: pointer;\n}\n\n@media (hover: hover) {\n  .sp-dialog-close:hover {\n    color: var(--dsw-alias-label-primary);\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n\n.sp-dialog-sub {\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n}\n\n.sp-stats {\n  display: flex;\n  flex-direction: column;\n  gap: 1px;\n}\n\n.sp-stats-row {\n  display: flex;\n  gap: 12px;\n  align-items: center;\n  justify-content: space-between;\n  padding: 5px 0;\n  border-bottom: 0.5px solid var(--dsw-alias-border-l1);\n}\n\n.sp-stats-name {\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n}\n\n.sp-stats-value {\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n  font-weight: 500;\n}\n\n.sp-dialog-note {\n  margin: 0;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11px;\n  line-height: 1.5;\n}\n\n/* ---- settings --------------------------------------------------------- */\n\n.sp-set-group {\n  display: flex;\n  flex-direction: column;\n  gap: 6px;\n}\n\n.sp-set-title {\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n  font-weight: 500;\n}\n\n/* A row of swatches, each a small sample of what it selects: the felt swatches\n * paint the table's own gradient, the back swatches the card-back recipe, so a\n * choice is made by eye rather than by name. */\n.sp-set-row {\n  display: grid;\n  grid-template-columns: repeat(4, minmax(0, 1fr));\n  gap: 6px;\n}\n\n.sp-swatch {\n  position: relative;\n  display: flex;\n  align-items: flex-end;\n  justify-content: center;\n  box-sizing: border-box;\n  aspect-ratio: 3 / 4;\n  padding: 3px;\n  overflow: hidden;\n  font: inherit;\n  border: 1.5px solid var(--dsw-alias-border-l2);\n  border-radius: var(--dsw-radius-xs);\n  cursor: pointer;\n}\n\n.sp-swatch:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  outline-offset: 1px;\n}\n\n/* The pick carries a ring and lifts a step, so the current choice is unmistakable\n * against three unselected neighbours. */\n.sp-swatch-on {\n  border-color: var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n  box-shadow: 0 0 0 1px var(--dsw-alias-brand-primary-new-colorprimary-new-color);\n}\n\n.sp-swatch-label {\n  overflow: hidden;\n  max-width: 100%;\n  padding: 0 2px;\n  color: #fff;\n  font-size: 9px;\n  line-height: 1.3;\n  text-align: center;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.6);\n}\n\n/* Felt samples: the same four colour pairs the table defines. */\n.sp-table-swatch-green { background: linear-gradient(160deg, #2e8b63, #237552); }\n.sp-table-swatch-blue { background: linear-gradient(160deg, #2f6fa8, #245a8a); }\n.sp-table-swatch-red { background: linear-gradient(160deg, #a63a50, #8a2c3f); }\n.sp-table-swatch-charcoal { background: linear-gradient(160deg, #5a5d63, #474a50); }\n\n/* Back samples: the shared card-back recipe in each colour. */\n.sp-back-swatch-classic,\n.sp-back-swatch-ruby,\n.sp-back-swatch-violet,\n.sp-back-swatch-midnight {\n  background-image:\n    linear-gradient(135deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%),\n    linear-gradient(315deg, rgba(255, 255, 255, 0.16) 25%, transparent 25%);\n  background-size: 7px 7px, 7px 7px;\n}\n\n.sp-back-swatch-classic { background-color: #2f68b0; }\n.sp-back-swatch-ruby { background-color: #b03050; }\n.sp-back-swatch-violet { background-color: #6444a0; }\n.sp-back-swatch-midnight { background-color: #33415c; }\n\n/* ---- result overlay --------------------------------------------------- */\n\n/* One card stands over the board at either end of a game: the win's spade on\n * accent ink, or the dead end's cross on the warning ink. */\n.sp-win {\n  position: absolute;\n  inset: 0;\n  z-index: 70;\n  display: flex;\n  align-items: center;\n  justify-content: center;\n  padding: 16px;\n  background: var(--dsw-alias-bg-mask-1);\n}\n\n/* The fireworks canvas fills the overlay under the result card: the display\n * plays behind the card rather than over it, so scores stay readable. */\n.sp-fireworks {\n  position: absolute;\n  inset: 0;\n  z-index: 0;\n  display: block;\n  width: 100%;\n  height: 100%;\n  pointer-events: none;\n}\n\n.sp-result-card {\n  position: relative;\n  z-index: 1;\n  display: flex;\n  flex-direction: column;\n  gap: 8px;\n  align-items: center;\n  box-sizing: border-box;\n  width: min(260px, 100%);\n  padding: 20px 16px;\n  text-align: center;\n  background: var(--dsw-alias-bg-layer-1);\n  border: 0.5px solid var(--dsw-alias-border-l3);\n  border-radius: var(--dsw-radius-lg);\n  box-shadow: 0 12px 32px var(--dsw-alias-bg-mask-2);\n}\n\n.sp-result-mark {\n  color: var(--dsw-alias-state-success-primary);\n  font-size: 30px;\n  line-height: 1;\n}\n\n.sp-result-title {\n  font-size: 15px;\n  font-weight: 600;\n}\n\n.sp-result-note {\n  margin: 0;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n  line-height: 1.5;\n}\n\n.sp-result-body {\n  display: flex;\n  flex-direction: column;\n  gap: 3px;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n  font-variant-numeric: tabular-nums;\n}\n\n.sp-result-btn {\n  margin-top: 4px;\n  padding: 6px 16px;\n  color: var(--dsw-alias-label-primary-foreground);\n  font: inherit;\n  font-size: 12px;\n  background: var(--dsw-alias-button-primary-fill);\n  border: 0;\n  border-radius: var(--dsw-radius-sm);\n  cursor: pointer;\n}\n\n/* A dead end reads in the warning ink, so it never looks like a win. */\n.sp-win-lost .sp-result-mark {\n  color: var(--dsw-alias-state-warn-primary);\n}\n\n/* ---- sidebar foot ----------------------------------------------------- */\n\n.sp-foot-action {\n  display: flex;\n  gap: 8px;\n  align-items: center;\n  box-sizing: border-box;\n  width: 100%;\n  padding: 6px 8px;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  font-size: 13px;\n  text-align: left;\n  background: transparent;\n  border: 0.5px solid transparent;\n  border-radius: var(--dsw-radius-sm);\n  cursor: pointer;\n}\n\n@media (hover: hover) {\n  .sp-foot-action:hover {\n    color: var(--dsw-alias-label-primary);\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n\n.sp-foot-text {\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n"
 
     /** Copy lookup outside a slot component, against the live locale. */
     function translate(key, params) {

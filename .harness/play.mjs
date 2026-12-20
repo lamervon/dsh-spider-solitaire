@@ -120,7 +120,7 @@ async function main() {
     check('deals ten columns', start.columns.length === 10)
     check('deals 44 face-down cards', start.columns.flat().filter(rank => rank === 'back').length === 44)
     check('deals 10 face-up cards', start.columns.flat().filter(rank => rank !== 'back').length === 10)
-    check('shows the opening score', start.score === '500', start.score)
+    check('shows the opening score', start.score === '0', start.score)
     check('starts with five stock deals', start.stock === 5, String(start.stock))
 
     // A drag: lift a movable single card onto a column whose top is one higher.
@@ -163,7 +163,7 @@ async function main() {
       const moved = after.columns[movePlan.to].length === start.columns[movePlan.to].length + 1
       check('a drag lands the run on its target', moved,
         `${start.columns[movePlan.to].length} -> ${after.columns[movePlan.to].length}`)
-      check('a move scores a point', Number(after.score) === Number(start.score) + 1, `${start.score} -> ${after.score}`)
+      check('a move that reveals a card scores 10 at x1', Number(after.score) === Number(start.score) + 10, `${start.score} -> ${after.score}`)
       check('a move counts one move', Number(after.moves) === Number(start.moves) + 1, `${start.moves} -> ${after.moves}`)
 
       // Undo restores the board exactly.
@@ -238,7 +238,7 @@ async function main() {
     await wait(250)
     check('the statistics dialog opens', JSON.parse(await readBoard()).dialog)
     check('the dialog shows the local-storage note',
-      await evaluate(`document.querySelector('.sp-dialog-note')?.textContent === '仅保存在本机。'`))
+      await evaluate(`[...document.querySelectorAll('.sp-dialog-note')].some(n => n.textContent === '仅保存在本机。')`))
     await send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', windowsVirtualKeyCode: 27 })
     await send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', windowsVirtualKeyCode: 27 })
     await wait(250)
@@ -252,7 +252,7 @@ async function main() {
     await evaluate(`[...document.querySelectorAll('.sp-menu-item')][2].click()`)
     await wait(350)
     const fourSuit = JSON.parse(await readBoard())
-    check('choosing a difficulty restarts the board', fourSuit.moves === '0' && fourSuit.score === '500',
+    check('choosing a difficulty restarts the board', fourSuit.moves === '0' && fourSuit.score === '0',
       `${fourSuit.moves}/${fourSuit.score}`)
 
     // A reload resumes the same board and keeps the difficulty.

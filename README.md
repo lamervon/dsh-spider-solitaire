@@ -43,7 +43,7 @@ The game is a right-Sidebar page tab, so it docks beside the conversation, float
 - **Drag** a card or run onto a column whose top card is one rank higher (any suit), or onto an empty column.
 - **Click** a movable run to select it, then click the destination column to move it. This is the trackpad- and keyboard-friendly path.
 - **Stock** in the bottom left deals one card onto every column; every column must hold a card first.
-- **Undo**, **Redo** and **Hint** sit in the toolbar. A hint outlines the suggested run and column; when no card can move, it highlights the stock instead, pointing at the deal. A hint on a board with no move and no stock left ends the game.
+- **Undo**, **Redo** and **Hint** sit in the toolbar. A hint prefers clearing a run or turning over a hidden card, choosing same-suit homes and keeping runs whole. When no such move exists it looks ahead for a setup that reaches one (including peeling a column down to its hidden card), fills empty columns that block the stock, or points at the deal when only pointless shuffling is left. If it cannot find any progress it says so instead of cycling a card back and forth. It outlines the run and destination and explains the reason in the status line; it never peeks at hidden cards or the stock order. A hint on a board with no move and no stock left ends the game.
 
 ## Languages
 
@@ -57,7 +57,9 @@ The board voices its own events: a soft slide as a run lands, a rustle when the 
 
 ## Difficulty and scoring
 
-One, two or four suits, chosen from the ↻ menu in the header. Scoring follows Microsoft's Spider: the game opens at **500**, each move scores **1**, and each completed king-to-ace run scores **100**.
+One, two or four suits, chosen from the ↻ menu in the header.
+
+The game opens at **0**. Ordinary moves earn nothing: only turning a hidden card face up (**+10**) or clearing a king-to-ace run (**+100**) scores. Both are multiplied by the current **combo**: every move that reveals a card or clears a run raises the multiplier by one, so consecutive scoring moves pay ×1, ×2, ×3 and so on. A move that makes no progress — including moving a card back and forth — or a stock deal resets the combo. A run cleared by a deal pays base value only. The header shows the live multiplier once it stacks past ×1; the result card reports the game's best combo.
 
 ## What is saved
 
@@ -66,7 +68,9 @@ Everything is stored in this browser's local storage, under the `dsh.spider.` pr
 - the game in progress, so a reload resumes the same board;
 - the last difficulty chosen;
 - whether the sound is on;
-- per-difficulty statistics: games played, games won, win rate, best score, best time and fewest moves.
+- per-difficulty statistics: games played, games won, win rate, best score, best combo, best time and fewest moves.
+
+Boards and statistics saved under the earlier 500 + move + 100 rules are upgraded in place: the board, move count, clock and win totals carry over, while old scores and best scores start fresh under combo scoring.
 
 Nothing is sent anywhere: there is no Host half beyond the empty bundle entry, no network request, and no model request. Clearing site data for the Harness page resets both the board and the statistics.
 
@@ -82,6 +86,8 @@ Disabling or removing the bundle removes the tab type, the foot button and the g
 node src/build.mjs                       # regenerate client.js after editing src/
 node src/test.mjs                        # rules, scoring, storage and copy parity
 node .harness/play.mjs                   # interaction checks in headless Chrome
+node .harness/score.mjs                  # combo chip, gain, best combo and rule copy
+node .harness/hint.mjs                   # look-ahead hints, their reasons and fallbacks
 ```
 
 The harness pages load over a local HTTP server rooted at the package directory, because the module loader needs `client.js` to resolve as a URL:
@@ -93,4 +99,3 @@ python -m http.server 8791 --bind 127.0.0.1
 ## License
 
 [MIT](LICENSE).
-

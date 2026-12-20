@@ -33,12 +33,24 @@ window.__ModuleLoader__.load({
     const RUN_LENGTH = 13
     /** Runs that win the game. */
     const RUNS_TO_WIN = 8
-    /** Score per card moved between columns. */
-    const SCORE_PER_MOVE = 1
-    /** Score per completed run. */
+    /** Points for turning a hidden card face up, before the combo multiplier. */
+    const SCORE_PER_REVEAL = 10
+    /** Points for completing a king-to-ace run, before the combo multiplier. */
     const SCORE_PER_RUN = 100
-    /** The opening score every Spider implementation starts from. */
-    const START_SCORE = 500
+    /**
+     * Games open at zero: only progress earns points.
+     *
+     * A move that turns a hidden card face up or clears a run raises the combo
+     * by one and pays (revealed × 10 + cleared × 100) × combo. A move that does
+     * neither earns nothing and resets the combo, so moving a card back and
+     * forth cannot farm points; a stock deal resets it too. Saved boards from
+     * the earlier 500 + moves + 100 scoring are upgraded to this schema.
+     */
+    const START_SCORE = 0
+    /** Saved-game schema version that carries the combo score. */
+    const GAME_VERSION = 2
+    /** Saved-statistics schema version that carries combo records. */
+    const STATS_VERSION = 2
     /** One deal's flight: rise, cross, land. */
     const DEAL_FLIGHT_MS = 620
     /** Each card starts this much later than the one before it. */
@@ -117,13 +129,15 @@ window.__ModuleLoader__.load({
         next += 10
       }
       return {
-        version: 1,
+        version: GAME_VERSION,
         difficulty,
         seed,
         columns,
         stock,
         completed: 0,
         score: START_SCORE,
+        combo: 0,
+        bestCombo: 0,
         moves: 0,
         startedAt: null,
         finishedAt: null,
@@ -194,13 +208,42 @@ window.__ModuleLoader__.load({
       return 1
     }
 
+    /** How many tableau cards are still face down. */
+    function hiddenInColumns(columns) {
+      let hidden = 0
+      for (const column of columns) {
+        for (const card of column.cards) if (!card.faceUp) hidden += 1
+      }
+      return hidden
+    }
+
+    /**
+     * Score one move's progress and step the combo.
+     *
+     * Any reveal or cleared run makes the move count as progress: it raises
+     * the combo by one and multiplies every point earned on the move by that
+     * new combo. A move with neither resets the combo and pays nothing, so
+     * shuffling a card back and forth costs the streak without scoring.
+     */
+    function scoreProgress(state, revealed, cleared) {
+      const previous = state.combo ?? 0
+      const best = state.bestCombo ?? 0
+      if (revealed === 0 && cleared === 0) return { combo: 0, bestCombo: best, gain: 0 }
+      const combo = previous + 1
+      const gain = (revealed * SCORE_PER_REVEAL + cleared * SCORE_PER_RUN) * combo
+      return { combo, bestCombo: Math.max(best, combo), gain }
+    }
+
     /** Fold a transition's effects into the next state. */
-    function afterMove(state, columns, cleared, moves, scoreGain) {
+    function afterMove(state, columns, cleared, moves, scoring) {
       const next = {
         ...state,
+        version: GAME_VERSION,
         columns,
         completed: state.completed + cleared,
-        score: state.score + scoreGain,
+        score: state.score + scoring.gain,
+        combo: scoring.combo,
+        bestCombo: scoring.bestCombo,
         moves: state.moves + moves,
         startedAt: state.startedAt ?? Date.now(),
       }
@@ -218,11 +261,14 @@ window.__ModuleLoader__.load({
       if (!isRunStart(source, index)) return { reason: 'unmovable' }
       const run = source.cards.slice(index)
       if (!fits(run[0].rank, target)) return { reason: 'fit' }
+      const hiddenBefore = hiddenInColumns(state.columns)
       const columns = state.columns.map(column => ({ cards: column.cards.slice() }))
       columns[from].cards.length = index
       columns[to].cards.push(...run)
       const cleared = settleColumn(columns[from]) + settleColumn(columns[to])
-      return { state: afterMove(state, columns, cleared, 1, SCORE_PER_MOVE + cleared * SCORE_PER_RUN), cleared }
+      const revealed = hiddenBefore - hiddenInColumns(columns)
+      const scoring = scoreProgress(state, revealed, cleared)
+      return { state: afterMove(state, columns, cleared, 1, scoring), cleared, gained: scoring.gain }
     }
 
     /** Deal one stock round, or report why it is refused. */
@@ -240,9 +286,13 @@ window.__ModuleLoader__.load({
       })
       let cleared = 0
       for (const column of columns) cleared += settleColumn(column)
+      // A deal always breaks the streak and its cleared runs pay base value
+      // only: the player bought those points with a new row, not with a combo.
+      const scoring = { combo: 0, bestCombo: state.bestCombo ?? 0, gain: cleared * SCORE_PER_RUN }
       return {
-        state: { ...afterMove(state, columns, cleared, 1, cleared * SCORE_PER_RUN), stock },
+        state: { ...afterMove(state, columns, cleared, 1, scoring), stock },
         cleared,
+        gained: scoring.gain,
       }
     }
 
@@ -320,57 +370,287 @@ window.__ModuleLoader__.load({
       return null
     }
 
-    /**
-     * What the player should do next: a move, the stock, or nothing.
-     *
-     * The three outcomes are what the hint and the end-of-game check both need:
-     * - `{ from, index, to }` — the most useful legal move;
-     * - `{ deal: true }` — no card can move, but a stock round is available.
-     *   The stock refuses to deal onto an empty column, but an empty column
-     *   always accepts a column's top card, so this branch is reached only with
-     *   every column occupied;
-     * - `null` — nothing moves and no stock remains, which ends the game.
-     */
-    function suggest(state) {
-      let best = null
-      let bestWeight = -Infinity
+    /** Width of the setup-move beam the hint search keeps at each depth. */
+    const HINT_BEAM = 40
+    /** How many setup moves ahead the hint search looks for progress. */
+    const HINT_SETUP_DEPTH = 4
+    /** Small cost per setup step, so the shortest route to progress wins ties. */
+    const HINT_STEP_COST = 12
+    /** State budget for one column's peel search in the hint planner. */
+    const HINT_PEEL_STATES = 2400
+
+    /** Every legal move that lifts a run out of one column. */
+    function movesFromColumn(state, from) {
+      const moves = []
+      const source = state.columns[from]
+      const start = movableStart(source)
+      if (start === -1) return moves
+      for (let index = start; index < source.cards.length; index += 1) {
+        const head = source.cards[index]
+        for (let to = 0; to < state.columns.length; to += 1) {
+          if (to !== from && fits(head.rank, state.columns[to])) moves.push({ from, index, to })
+        }
+      }
+      return moves
+    }
+
+    /** Every legal run move, including each suffix of a same-suit descent. */
+    function legalMoves(state) {
+      const moves = []
       for (let from = 0; from < state.columns.length; from += 1) {
-        const source = state.columns[from]
-        const start = movableStart(source)
-        if (start === -1) continue
-        for (let index = start; index < source.cards.length; index += 1) {
-          const head = source.cards[index]
-          for (let to = 0; to < state.columns.length; to += 1) {
-            if (to === from) continue
-            const target = state.columns[to]
-            if (!fits(head.rank, target)) continue
-            const top = target.cards[target.cards.length - 1]
-            const exposes = index > 0 && !source.cards[index - 1].faceUp
-            const weight = (top !== undefined && top.suit === head.suit ? 400 : 0)
-              + (exposes ? 250 : 0)
-              + (top === undefined ? -80 : 0)
-              + (source.cards.length - index) * 4
-              + head.rank
-            if (weight > bestWeight) {
-              bestWeight = weight
-              best = { from, index, to }
+        for (const move of movesFromColumn(state, from)) moves.push(move)
+      }
+      return moves
+    }
+
+    /** A collision-free key for a board, used to keep the hint search from cycling. */
+    function boardSignature(state) {
+      return state.columns
+        .map(column => column.cards
+          .map(card => `${card.id}:${card.rank}:${card.suit}:${card.faceUp ? 'u' : 'd'}`)
+          .join(','))
+        .join('|') + `#${state.stock.length}`
+    }
+
+    /**
+     * How orderly a tableau is; higher reads as a better position for the hint.
+     *
+     * Only face-up cards are inspected, so the hint cannot favour a move by
+     * peeking at a hidden card. Same-suit descents are the only runs that can
+     * clear, mixed-suit joins block them, and an empty column is breathing room.
+     */
+    function boardValue(state) {
+      let value = -hiddenInColumns(state.columns) * 2
+      for (const column of state.columns) {
+        const cards = column.cards
+        if (cards.length === 0) {
+          value += 80
+          continue
+        }
+        for (let index = 0; index + 1 < cards.length; index += 1) {
+          const low = cards[index]
+          const high = cards[index + 1]
+          if (!low.faceUp || !high.faceUp || low.rank !== high.rank + 1) continue
+          value += low.suit === high.suit ? 30 : -12
+        }
+      }
+      return value
+    }
+
+    /** Value of a scoring move: clears dominate, reveals lead the rest. */
+    function progressValue(before, outcome) {
+      const after = outcome.state
+      const cleared = after.completed - before.completed
+      const revealed = hiddenInColumns(before.columns) - hiddenInColumns(after.columns)
+      return cleared * 100000 + revealed * 4000 + boardValue(after)
+    }
+
+    /**
+     * Look for the shortest way to peel one covered column down to its hidden
+     * card: every planned move lifts a run out of that same column, onto a
+     * fitting top or an empty column elsewhere. A column with a five-card
+     * face-up pile can need several such lifts before it yields, which a
+     * one-move heuristic can never see. The search stops at the reveal and
+     * never looks at what the hidden card is, so it is not cheating.
+     * @returns `{ value, first, goal }` for the best peel plan, or null.
+     */
+    function peelPlan(state) {
+      let best = null
+      for (let target = 0; target < state.columns.length; target += 1) {
+        const column = state.columns[target]
+        if (!column.cards.some(card => !card.faceUp)) continue
+        if (movableStart(column) === -1) continue
+        const seen = new Set([boardSignature(state)])
+        const queue = [{ state, first: null, depth: 0 }]
+        let head = 0
+        let goalDepth = Infinity
+        let local = null
+        while (head < queue.length && queue.length <= HINT_PEEL_STATES) {
+          const node = queue[head]
+          head += 1
+          if (node.depth >= goalDepth) continue
+          for (const move of movesFromColumn(node.state, target)) {
+            const outcome = moveRun(node.state, move.from, move.index, move.to)
+            if (outcome.reason !== undefined) continue
+            const depth = node.depth + 1
+            const first = node.first ?? { from: move.from, index: move.index, to: move.to }
+            if (outcome.gained > 0) {
+              const value = progressValue(node.state, outcome) - depth * HINT_STEP_COST
+              if (local === null || value > local.value) local = { value, first, goal: 'reveal' }
+              if (depth < goalDepth) goalDepth = depth
+              continue
+            }
+            if (depth >= goalDepth) continue
+            const after = outcome.state
+            const signature = boardSignature(after)
+            if (seen.has(signature)) continue
+            seen.add(signature)
+            queue.push({ state: after, first, depth })
+          }
+        }
+        if (local !== null && (best === null || local.value > best.value)) best = local
+      }
+      return best
+    }
+
+    /**
+     * Plan the shortest simple route to a dealable tableau when empty columns
+     * block the stock: lift a movable suffix off a column that still keeps at
+     * least one card behind, into an empty column. Each step turns one empty
+     * column into an occupied one without uncovering hidden cards.
+     * @returns `{ first, depth, goal: 'deal' }`, or null when there are not
+     * enough cards to occupy all ten columns.
+     */
+    function fillPlan(state) {
+      if (state.stock.length === 0) return null
+      let current = state
+      let first = null
+      let steps = 0
+      while (current.columns.some(column => column.cards.length === 0)) {
+        let choice = null
+        for (let from = 0; from < current.columns.length; from += 1) {
+          const source = current.columns[from]
+          if (source.cards.length <= 1) continue
+          const start = movableStart(source)
+          if (start === -1) continue
+          for (let index = Math.max(start, 1); index < source.cards.length; index += 1) {
+            for (let to = 0; to < current.columns.length; to += 1) {
+              if (current.columns[to].cards.length !== 0) continue
+              const outcome = moveRun(current, from, index, to)
+              if (outcome.reason !== undefined || outcome.gained > 0) continue
+              const value = boardValue(outcome.state)
+              if (choice === null || value > choice.value) {
+                choice = { value, move: first ?? { from, index, to }, state: outcome.state }
+              }
             }
           }
         }
+        if (choice === null) return null
+        if (first === null) first = choice.move
+        current = choice.state
+        steps += 1
+        if (steps > state.columns.length) return null
       }
-      if (best !== null) return best
-      if (state.stock.length === 0) return null
-      return { deal: true }
+      return first === null ? null : { first, depth: steps, goal: 'deal' }
+    }
+
+    /**
+     * What the player should do next: a move (with a reason), the stock, or nothing.
+     *
+     * The hint is a bounded planner rather than a fixed ranking of single cards:
+     * - progress moves (a clear or a reveal) are scored by how well they leave
+     *   the tableau: clears first, then same-suit joins, whole runs, and columns
+     *   kept in reserve;
+     * - if none is available, a column-peel search and then a bounded beam
+     *   search look for short face-up setup lines that reach progress; if empty
+     *   columns block the stock, a fill planner looks for a route to a dealable
+     *   tableau. All of these stop at the reveal, so they never peek at hidden
+     *   cards or the stock order;
+     * - when no line improves the board, a deal is preferred over shuffling;
+     * - if nothing can make progress, `{ stuck: true }` says so instead of
+     *   cycling between two moves; `null` means no move and no stock remain,
+     *   which ends the game.
+     *
+     * Returns `{ from, index, to, why }` for a move, or `{ deal: true, why }` for
+     * the stock. `why` is one of `clear`, `reveal`, `setup` (with `goal`),
+     * `build`, `fill`, or `deal`.
+     */
+    function suggest(state) {
+      const moves = legalMoves(state)
+      const fullBoard = state.columns.every(column => column.cards.length > 0)
+      let bestProgress = null
+      let bestFallback = null
+      let bestSafeFallback = null
+      for (const move of moves) {
+        const outcome = moveRun(state, move.from, move.index, move.to)
+        if (outcome.reason !== undefined) continue
+        if (outcome.gained > 0) {
+          const value = progressValue(state, outcome)
+          if (bestProgress === null || value > bestProgress.value) {
+            bestProgress = { ...move, value, why: outcome.cleared > 0 ? 'clear' : 'reveal' }
+          }
+        } else {
+          const value = boardValue(outcome.state)
+          if (bestFallback === null || value > bestFallback.value) bestFallback = { ...move, value }
+          if (outcome.state.columns.every(column => column.cards.length > 0)
+            && (bestSafeFallback === null || value > bestSafeFallback.value)) {
+            bestSafeFallback = { ...move, value }
+          }
+        }
+      }
+      if (bestProgress !== null) {
+        const { value, ...hint } = bestProgress
+        return hint
+      }
+
+      const rootValue = boardValue(state)
+      const canDealNow = state.stock.length > 0 && fullBoard
+      let frontier = [{ state, first: null }]
+      const visited = new Set([boardSignature(state)])
+      let bestPlan = peelPlan(state)
+      for (let depth = 1; depth <= HINT_SETUP_DEPTH; depth += 1) {
+        const next = []
+        for (const node of frontier) {
+          for (const move of legalMoves(node.state)) {
+            const outcome = moveRun(node.state, move.from, move.index, move.to)
+            if (outcome.reason !== undefined) continue
+            const after = outcome.state
+            const signature = boardSignature(after)
+            if (visited.has(signature)) continue
+            visited.add(signature)
+            const first = node.first ?? { from: move.from, index: move.index, to: move.to }
+            if (outcome.gained > 0) {
+              const value = progressValue(node.state, outcome) - depth * HINT_STEP_COST
+              if (bestPlan === null || value > bestPlan.value) {
+                bestPlan = { value, first, depth, goal: outcome.cleared > 0 ? 'clear' : 'reveal' }
+              }
+              continue
+            }
+            next.push({ state: after, first, value: boardValue(after) - depth * HINT_STEP_COST })
+          }
+        }
+        if (next.length === 0) break
+        next.sort((a, b) => b.value - a.value)
+        frontier = next.slice(0, HINT_BEAM)
+      }
+      if (bestPlan !== null) return { ...bestPlan.first, why: 'setup', goal: bestPlan.goal }
+      if (state.stock.length > 0 && !canDealNow) {
+        const fill = fillPlan(state)
+        if (fill !== null) return { ...fill.first, why: 'fill' }
+      }
+      // While the stock is ready, a tidy move is only worth doing if it keeps
+      // every column occupied; freeing a column would just have to be filled
+      // again before the deal and would let the hint loop fill -> tidy -> fill.
+      const tidy = canDealNow ? bestSafeFallback : bestFallback
+      const improving = tidy !== null && tidy.value > rootValue
+      if (state.stock.length > 0 && canDealNow) {
+        if (improving) {
+          const { value, ...hint } = tidy
+          return { ...hint, why: 'build' }
+        }
+        return { deal: true, why: 'deal' }
+      }
+      if (improving) {
+        const { value, ...hint } = tidy
+        return { ...hint, why: 'build' }
+      }
+      if (bestFallback !== null) return { stuck: true, why: 'stuck' }
+      return state.stock.length === 0 ? null : { deal: true, why: 'deal' }
     }
 
     /** Whether a saved value is still a playable board. */
     function isGameState(value) {
       if (value === null || typeof value !== 'object') return false
+      if (value.version !== 1 && value.version !== GAME_VERSION) return false
       if (!Array.isArray(value.columns) || value.columns.length !== 10) return false
       if (!Array.isArray(value.stock)) return false
-      if (typeof value.score !== 'number' || typeof value.completed !== 'number') return false
+      if (typeof value.score !== 'number' || !Number.isFinite(value.score) || value.score < 0) return false
+      if (typeof value.completed !== 'number' || typeof value.moves !== 'number') return false
       if (typeof value.difficulty !== 'string' || !(value.difficulty in SUITS)) return false
-      if (typeof value.moves !== 'number') return false
+      if (value.version === GAME_VERSION) {
+        if (!Number.isInteger(value.combo) || value.combo < 0) return false
+        if (!Number.isInteger(value.bestCombo) || value.bestCombo < value.combo) return false
+      }
       for (const column of value.columns) {
         if (column === null || typeof column !== 'object' || !Array.isArray(column.cards)) return false
         for (const card of column.cards) {
@@ -392,6 +672,21 @@ window.__ModuleLoader__.load({
         }
       }
       return true
+    }
+
+    /**
+     * Bring a saved board onto the current scoring schema.
+     *
+     * Version 1 scored 500 + moves + 100 per run, which has no fair conversion
+     * into combo points: its opening 500 and its per-move points have no
+     * meaning here. An in-progress version 1 board keeps its cards, seed,
+     * clock and move count and resumes from zero; an invalid board returns
+     * null so the caller deals a new game instead.
+     */
+    function upgradeGame(value) {
+      if (!isGameState(value)) return null
+      if (value.version === GAME_VERSION) return value
+      return { ...value, version: GAME_VERSION, score: START_SCORE, combo: 0, bestCombo: 0 }
     }
 
     /** Seconds from the first move to the win, or to now. */
@@ -584,12 +879,17 @@ window.__ModuleLoader__.load({
 
     /** An empty per-difficulty record. */
     function emptyRecord() {
-      return { played: 0, won: 0, bestScore: null, bestSeconds: null, bestMoves: null }
+      return { played: 0, won: 0, bestScore: null, bestCombo: null, bestSeconds: null, bestMoves: null }
     }
 
     /** An empty statistics table. */
     function emptyStats() {
-      return { 'one-suit': emptyRecord(), 'two-suits': emptyRecord(), 'four-suits': emptyRecord() }
+      return {
+        version: STATS_VERSION,
+        'one-suit': emptyRecord(),
+        'two-suits': emptyRecord(),
+        'four-suits': emptyRecord(),
+      }
     }
 
     /** Read the statistics table with every record normalized. */
@@ -597,6 +897,10 @@ window.__ModuleLoader__.load({
       const value = parse(read(STATS_KEY))
       const stats = emptyStats()
       if (value === null || typeof value !== 'object') return stats
+      // Version 1 tracked best scores under the old 500 + moves + 100 rules;
+      // those totals are not comparable with combo scores, so the leaderboard
+      // starts fresh while played, won, time and move records carry over.
+      const legacy = value.version !== STATS_VERSION
       for (const key of DIFFICULTY_KEYS) {
         const record = value[key]
         if (record === null || typeof record !== 'object') continue
@@ -605,7 +909,8 @@ window.__ModuleLoader__.load({
         stats[key] = {
           played: count('played'),
           won: count('won'),
-          bestScore: maybe('bestScore'),
+          bestScore: legacy ? null : maybe('bestScore'),
+          bestCombo: legacy ? null : maybe('bestCombo'),
           bestSeconds: maybe('bestSeconds'),
           bestMoves: maybe('bestMoves'),
         }
@@ -620,11 +925,16 @@ window.__ModuleLoader__.load({
       const replace = (previous, next, beats) => (previous === null || beats(next, previous) ? next : previous)
       return {
         ...stats,
+        version: STATS_VERSION,
         [difficulty]: {
           played: current.played + 1,
           won: current.won + (result.won ? 1 : 0),
           // A best score counts every game; the best time and move count are wins only.
           bestScore: replace(current.bestScore, result.score, (next, previous) => next > previous),
+          // The longest combo counts every game too: a high streak can end in a loss.
+          bestCombo: result.bestCombo > 0
+            ? replace(current.bestCombo, result.bestCombo, (next, previous) => next > previous)
+            : current.bestCombo,
           bestSeconds: result.won ? replace(current.bestSeconds, result.seconds, (next, previous) => next < previous) : current.bestSeconds,
           bestMoves: result.won ? replace(current.bestMoves, result.moves, (next, previous) => next < previous) : current.bestMoves,
         },
@@ -634,7 +944,9 @@ window.__ModuleLoader__.load({
     /** Read the game to resume, or null when none is saved or it is unplayable. */
     function loadGame() {
       const value = parse(read(GAME_KEY))
-      return isGameState(value) ? value : null
+      const game = upgradeGame(value)
+      if (game !== null && value.version !== GAME_VERSION) saveGame(game)
+      return game
     }
 
     /** Persist the game. */
@@ -779,6 +1091,7 @@ window.__ModuleLoader__.load({
         record({
           won: true,
           score: state.score,
+          bestCombo: state.bestCombo ?? 0,
           seconds: elapsedSeconds(state, state.finishedAt ?? Date.now()),
           moves: state.moves,
         })
@@ -787,7 +1100,13 @@ window.__ModuleLoader__.load({
       /** Record an abandoned, unfinished game as a loss. */
       const recordAbandon = React.useCallback(() => {
         if (state.startedAt === null || state.won) return
-        record({ won: false, score: state.score, seconds: elapsedSeconds(state, Date.now()), moves: state.moves })
+        record({
+          won: false,
+          score: state.score,
+          bestCombo: state.bestCombo ?? 0,
+          seconds: elapsedSeconds(state, Date.now()),
+          moves: state.moves,
+        })
       }, [record, state])
 
       /**
@@ -855,7 +1174,13 @@ window.__ModuleLoader__.load({
         if (state.won || state.lost) return
         const ended = { ...state, lost: true, finishedAt: Date.now() }
         commit(ended, state)
-        record({ won: false, score: ended.score, seconds: elapsedSeconds(ended, ended.finishedAt), moves: ended.moves })
+        record({
+          won: false,
+          score: ended.score,
+          bestCombo: ended.bestCombo ?? 0,
+          seconds: elapsedSeconds(ended, ended.finishedAt),
+          moves: ended.moves,
+        })
       }, [commit, record, state])
 
       return { state, stats, move, deal, restart, undo, redo, giveUp, canUndo, canRedo, notice, flash }
@@ -1130,6 +1455,7 @@ window.__ModuleLoader__.load({
         ['stats.won', String(record.won)],
         ['stats.rate', `${rate}%`],
         ['stats.bestScore', orDash(record.bestScore, String)],
+        ['stats.bestCombo', orDash(record.bestCombo, n => `\u00d7${n}`)],
         ['stats.bestTime', orDash(record.bestSeconds, formatClock)],
         ['stats.bestMoves', orDash(record.bestMoves, String)],
       ]
@@ -1152,6 +1478,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'sp-stats-value' }, value),
             )),
           ),
+          h('p', { className: 'sp-dialog-note' }, t('score.rule')),
           h('p', { className: 'sp-dialog-note' }, t('stats.local')),
         ),
       )
@@ -1446,6 +1773,11 @@ window.__ModuleLoader__.load({
       const [cardWidth, setCardWidth] = React.useState(48)
       const [boardHeight, setBoardHeight] = React.useState(0)
       const [soundOn, setSoundOn] = React.useState(loadSound)
+      /** The points just earned, floated out beside the score for a moment. */
+      const [gain, setGain] = React.useState(null)
+      const previousScore = React.useRef(state.score)
+      const gainSeq = React.useRef(0)
+      const gainTimer = React.useRef(0)
       const gesture = React.useRef(null)
       const swallow = React.useRef(false)
       const boardRef = React.useRef(null)
@@ -1514,9 +1846,27 @@ window.__ModuleLoader__.load({
       // A new board invalidates both transients.
       React.useEffect(() => { setSelection(null); setHint(null) }, [state])
 
+      // Show how many points the last move earned; undo and a new deal clear it.
+      React.useEffect(() => {
+        const delta = state.score - previousScore.current
+        previousScore.current = state.score
+        if (delta <= 0) {
+          setGain(null)
+          return undefined
+        }
+        gainSeq.current += 1
+        setGain({ id: gainSeq.current, amount: delta })
+        globalThis.clearTimeout(gainTimer.current)
+        gainTimer.current = globalThis.setTimeout(() => { setGain(null) }, 1250)
+        return undefined
+      }, [state.score])
+
       // The flight overlay outlives no board: leaving it (or unmounting) must
       // clear its timer so a late callback cannot touch an unmounted board.
-      React.useEffect(() => () => { globalThis.clearTimeout(flyingTimer.current) }, [])
+      React.useEffect(() => () => {
+        globalThis.clearTimeout(flyingTimer.current)
+        globalThis.clearTimeout(gainTimer.current)
+      }, [])
 
       /** A move or deal refused because the board is finished. */
       const refuseFinished = React.useCallback(() => { if (over) game.flash(lost ? 'refuse.lost' : 'refuse.finished') }, [game, lost, over])
@@ -1774,10 +2124,11 @@ window.__ModuleLoader__.load({
       /**
        * Point at what the player should do next.
        *
-       * A card move outlines its run and target column; the stock glows when no
-       * card can move but a round is available, so the hint points at the exact
-       * thing to click. A stock that cannot be dealt while a column stands empty
-       * is explained, and a board with no move and no stock ends the game.
+       * A card move outlines its run and target column and the status line says
+       * why: a clear, a reveal, a setup step, or a tidy join before the stock.
+       * The stock glows when dealing is the best next step, or when an empty
+       * column has to be filled before dealing. A board with no move and no
+       * stock ends the game.
        */
       const onHint = React.useCallback(() => {
         if (over) {
@@ -1788,6 +2139,13 @@ window.__ModuleLoader__.load({
         if (next === null) {
           // Nothing moves and nothing is left to deal: the game is over.
           game.giveUp()
+          return
+        }
+        if (next.stuck === true) {
+          setSelection(null)
+          setHint(null)
+          setStockHint(false)
+          game.flash('hint.stuck')
           return
         }
         if (next.deal === true) {
@@ -1801,6 +2159,13 @@ window.__ModuleLoader__.load({
         setSelection(null)
         setStockHint(false)
         setHint(next)
+        game.flash(
+          next.why === 'clear' ? 'hint.clear'
+            : next.why === 'reveal' ? 'hint.reveal'
+              : next.why === 'setup' ? (next.goal === 'clear' ? 'hint.setupClear' : 'hint.setupReveal')
+                : next.why === 'fill' ? 'hint.fill'
+                  : 'hint.build',
+        )
         globalThis.setTimeout(() => { setHint(null) }, 2400)
       }, [game, refuseFinished, state, won])
 
@@ -1877,9 +2242,14 @@ window.__ModuleLoader__.load({
             )),
           ),
           h('div', { className: 'sp-meta' },
-            h('span', { className: 'sp-meta-item' },
-              h('span', { className: 'sp-meta-label' }, t('score')),
-              h('span', { className: 'sp-meta-value' }, String(state.score)),
+            h('span', { className: 'sp-meta-item sp-meta-score' },
+              h('span', { className: 'sp-meta-label', title: t('score.rule') }, t('score')),
+              h('span', { className: 'sp-meta-value', title: t('score.rule') }, String(state.score)),
+              (state.combo ?? 0) > 1 && h('span', {
+                className: 'sp-combo',
+                title: t('score.rule'),
+                'aria-label': `${t('combo')} \u00d7${state.combo}`,
+              }, `${t('combo')} \u00d7${state.combo}`),
             ),
             h('span', { className: 'sp-meta-item' },
               h('span', { className: 'sp-meta-label' }, t('moves')),
@@ -1889,6 +2259,11 @@ window.__ModuleLoader__.load({
               h('span', { className: 'sp-meta-label' }, t('time')),
               h('span', { className: 'sp-meta-value' }, formatClock(seconds)),
             ),
+            gain !== null && h('span', {
+              key: gain.id,
+              className: 'sp-gain',
+              'aria-hidden': true,
+            }, `+${gain.amount}`),
           ),
           h('div', { className: 'sp-tools' },
             // The deal is the row's main action: an accented square of the same
@@ -1920,7 +2295,12 @@ window.__ModuleLoader__.load({
               icon: soundOn ? 'sound' : 'muted',
             }),
             h('span', { className: 'sp-tools-gap' }),
-            h('span', { className: 'sp-status', role: 'status', 'aria-live': 'polite' },
+            h('span', {
+              className: 'sp-status',
+              role: 'status',
+              'aria-live': 'polite',
+              title: game.notice === null ? undefined : t(game.notice),
+            },
               game.notice === null ? '' : t(game.notice),
             ),
           ),
@@ -1976,6 +2356,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'sp-result-body' },
               h('span', null, `${t('runs')} ${state.completed}/${RUNS_TO_WIN}`),
               h('span', null, `${t('score')} ${state.score}`),
+              h('span', null, `${t('stats.bestCombo')} ${(state.bestCombo ?? 0) > 0 ? `\u00d7${state.bestCombo}` : '\u2014'}`),
               h('span', null, `${t('time')} ${formatClock(seconds)}`),
               h('span', null, `${t('moves')} ${state.moves}`),
             ),

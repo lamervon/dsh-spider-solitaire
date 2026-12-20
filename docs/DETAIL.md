@@ -11,10 +11,11 @@ The deck is 104 cards dealt into ten columns: six in the first four, five in the
 - **Double click** a run to send it to its first legal home.
 - **Grab** any card and the whole same-suit run below it comes with it, so a descent can be split at any card.
 - **Stock** (bottom right) deals one card onto every column; every column must be occupied first.
+- **Hint** (toolbar) prefers a run clear or a reveal, with same-suit homes, whole runs and empty columns valued above off-suit joins and splits. When no move makes progress, it looks ahead for face-up setup moves that do (including peeling a covered column down to its hidden card), fills empty columns so the stock can be dealt, or points at the stock when only shuffling remains. If it finds no progress at all it says so instead of suggesting a pointless cycle. It never looks at hidden cards or stock order, and explains the suggested move in the status line.
 
 ## Scoring
 
-Microsoft's Spider scoring: the game opens at 500, each move scores 1, and each completed king-to-ace run scores 100. One, two and four suit difficulties are offered.
+The game opens at 0. Ordinary moves score nothing. Turning a hidden card face up scores 10 and clearing a king-to-ace run scores 100, each multiplied by the current combo. Every move that reveals a card or clears a run raises the combo by one (×1, ×2, ×3, …); a move that makes no progress, such as moving a card back and forth, or a stock deal resets it. Runs cleared by a deal pay base value only. The header shows the live multiplier once it stacks, and the result card and statistics keep the best combo. One, two and four suit difficulties are offered.
 
 ## Ending a game
 

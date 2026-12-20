@@ -230,9 +230,12 @@
 }
 
 .sp-meta {
+  position: relative;
   display: flex;
   gap: 14px;
   align-items: baseline;
+  flex-wrap: wrap;
+  row-gap: 2px;
 }
 
 .sp-meta-item {
@@ -251,6 +254,66 @@
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   font-weight: 500;
+}
+
+/* The score anchors two short-lived signals: the combo pill that appears once
+ * the multiplier has stacked, and the points the last move earned. The pill
+ * sits in the score row; the gain floats at the row's empty right end, out of
+ * the way of the move and clock counters. */
+.sp-meta-score {
+  flex: none;
+}
+
+.sp-combo {
+  flex: none;
+  padding: 0 5px;
+  color: var(--dsw-alias-brand-primary-new-colorprimary-new-color);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 1.65;
+  white-space: nowrap;
+  background: var(--dsw-alias-interactive-bg-active);
+  border: 0.5px solid var(--dsw-alias-brand-primary-new-colorprimary-new-color);
+  border-radius: 999px;
+}
+
+.sp-gain {
+  position: absolute;
+  top: 50%;
+  right: 0;
+  color: var(--dsw-alias-state-success-primary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: sp-gain-rise 1.2s ease-out both;
+}
+
+@keyframes sp-gain-rise {
+  0% {
+    opacity: 0;
+    transform: translateY(-20%);
+  }
+
+  18% {
+    opacity: 1;
+    transform: translateY(-50%);
+  }
+
+  100% {
+    opacity: 0;
+    transform: translateY(-130%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-gain {
+    animation: none;
+    transform: translateY(-50%);
+  }
 }
 
 /* The tool row: four square buttons on one baseline, then the status line. The

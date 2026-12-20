@@ -62,7 +62,7 @@ await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.
 await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', buttons: 0, clickCount: 1 })
 await wait(500)
 const after = JSON.parse((await send('Runtime.evaluate', { expression: `JSON.stringify({ moves: [...document.querySelectorAll('.sp-meta-value')][1].textContent, score: [...document.querySelectorAll('.sp-meta-value')][0].textContent, cols: [...document.querySelectorAll('[data-column]')].map(c => c.querySelectorAll('.sp-card').length).join(','), lost: JSON.parse(localStorage.getItem('dsh.spider.stats.v1'))?.['two-suits']?.played ?? 0 })`, returnByValue: true })).result.result.value)
-check('the New game button deals a fresh board', after.cols === '6,6,6,6,5,5,5,5,5,5' && after.moves === '0' && after.score === '500', JSON.stringify(after))
+check('the New game button deals a fresh board', after.cols === '6,6,6,6,5,5,5,5,5,5' && after.moves === '0' && after.score === '0', JSON.stringify(after))
 check('the abandoned game was counted', after.lost === 1, 'played=' + after.lost)
 
 console.log(failures === 0 ? '\nPASS: New game button' : `\nFAIL: ${failures}`)
