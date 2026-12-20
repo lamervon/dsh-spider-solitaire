@@ -11,7 +11,7 @@ The deck is 104 cards dealt into ten columns: six in the first four, five in the
 - **Double click** a run to send it to its first legal home.
 - **Grab** any card and the whole same-suit run below it comes with it, so a descent can be split at any card.
 - **Stock** (bottom right) deals one card onto every column; every column must be occupied first.
-- **Hint** (toolbar) prefers a run clear or a reveal, with same-suit homes, whole runs and empty columns valued above off-suit joins and splits. When no move makes progress, it looks ahead for face-up setup moves that do (including peeling a covered column down to its hidden card), fills empty columns so the stock can be dealt, or points at the stock when only shuffling remains. If it finds no progress at all it says so instead of suggesting a pointless cycle. It never looks at hidden cards or stock order, and explains the suggested move in the status line.
+- **Hint** (toolbar) prefers a run clear or a reveal, with same-suit homes, whole runs and empty columns valued above off-suit joins and splits. When no move makes progress, it looks ahead for face-up setup moves that do (including peeling a covered column down to its hidden card), fills empty columns so the stock can be dealt, or points at the stock when only shuffling remains. If it finds no progress at all, the game ends as a loss and the result card offers a new deal. It never looks at hidden cards or stock order, and explains the suggested move in the status line.
 
 ## Scoring
 
@@ -19,7 +19,7 @@ The game opens at 0. Ordinary moves score nothing. Turning a hidden card face up
 
 ## Ending a game
 
-A game ends two ways. Clearing the eighth run wins with fireworks behind the result card. A board with no legal move and an empty stock is a dead end, reported honestly and counted as a loss. In both cases the result card offers a new deal.
+A game ends two ways. Clearing the eighth run wins with fireworks behind the result card. A board with no legal move and an empty stock, or a position where the hint planner finds nothing that can advance the game, is a dead end: the failure card reports it and counts one loss. In both cases the result card offers a new deal.
 
 ## Sound and appearance
 

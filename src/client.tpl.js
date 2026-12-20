@@ -547,9 +547,9 @@ window.__ModuleLoader__.load({
      *   tableau. All of these stop at the reveal, so they never peek at hidden
      *   cards or the stock order;
      * - when no line improves the board, a deal is preferred over shuffling;
-     * - if nothing can make progress, `{ stuck: true }` says so instead of
-     *   cycling between two moves; `null` means no move and no stock remain,
-     *   which ends the game.
+     * - if nothing can make progress, `{ stuck: true }` marks the game as a
+     *   loss instead of cycling between two moves; `null` means no move and no
+     *   stock remain, which also ends the game.
      *
      * Returns `{ from, index, to, why }` for a move, or `{ deal: true, why }` for
      * the stock. `why` is one of `clear`, `reveal`, `setup` (with `goal`),
@@ -1097,9 +1097,10 @@ window.__ModuleLoader__.load({
         })
       }, [state.won, state.moves, state.seed])
 
-      /** Record an abandoned, unfinished game as a loss. */
+      /** Record an abandoned, unfinished game as a loss; a game already ended
+       * by a dead end or a stuck board has been recorded by `giveUp`. */
       const recordAbandon = React.useCallback(() => {
-        if (state.startedAt === null || state.won) return
+        if (state.startedAt === null || state.won || state.lost) return
         record({
           won: false,
           score: state.score,
@@ -1165,9 +1166,10 @@ window.__ModuleLoader__.load({
       }, [state])
 
       /**
-       * End a game the player cannot finish: the stock is empty and no card
-       * moves. The board is stamped `finishedAt` with `lost` set, so the result
-       * panel reports it and the statistics count one loss — the same bookkeeping
+       * End a game the player cannot finish: the stock is empty with no legal
+       * move, or the hint planner can find no further progress. The board is
+       * stamped `finishedAt` with `lost` set, so the result panel reports the
+       * failure and the statistics count one loss — the same bookkeeping
        * `restart` does for an abandoned board, without dealing a new one.
        */
       const giveUp = React.useCallback(() => {
@@ -2136,16 +2138,12 @@ window.__ModuleLoader__.load({
           return
         }
         const next = suggest(state)
-        if (next === null) {
-          // Nothing moves and nothing is left to deal: the game is over.
-          game.giveUp()
-          return
-        }
-        if (next.stuck === true) {
+        if (next === null || next.stuck === true) {
+          // No move progresses and no stock can help: the game is lost.
           setSelection(null)
           setHint(null)
           setStockHint(false)
-          game.flash('hint.stuck')
+          game.giveUp()
           return
         }
         if (next.deal === true) {

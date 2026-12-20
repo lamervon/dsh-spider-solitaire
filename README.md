@@ -38,12 +38,12 @@ The game is a right-Sidebar page tab, so it docks beside the conversation, float
 
 ## How to play
 
-104 cards are dealt into ten columns. Build descending runs in one suit and complete eight king-to-ace runs to win. The game ends either way: all eight runs cleared is a win, and a board with no legal move and an empty stock is a dead end that the result card reports and counts as a loss.
+104 cards are dealt into ten columns. Build descending runs in one suit and complete eight king-to-ace runs to win. The game ends either way: all eight runs cleared is a win, and a board with no legal move and an empty stock — or one where the hint finds no way to make further progress — is a dead end that the result card reports as a loss, offering a new game.
 
 - **Drag** a card or run onto a column whose top card is one rank higher (any suit), or onto an empty column.
 - **Click** a movable run to select it, then click the destination column to move it. This is the trackpad- and keyboard-friendly path.
 - **Stock** in the bottom left deals one card onto every column; every column must hold a card first.
-- **Undo**, **Redo** and **Hint** sit in the toolbar. A hint prefers clearing a run or turning over a hidden card, choosing same-suit homes and keeping runs whole. When no such move exists it looks ahead for a setup that reaches one (including peeling a column down to its hidden card), fills empty columns that block the stock, or points at the deal when only pointless shuffling is left. If it cannot find any progress it says so instead of cycling a card back and forth. It outlines the run and destination and explains the reason in the status line; it never peeks at hidden cards or the stock order. A hint on a board with no move and no stock left ends the game.
+- **Undo**, **Redo** and **Hint** sit in the toolbar. A hint prefers clearing a run or turning over a hidden card, choosing same-suit homes and keeping runs whole. When no such move exists it looks ahead for a setup that reaches one (including peeling a column down to its hidden card), fills empty columns that block the stock, or points at the deal when only pointless shuffling is left. If it cannot find any progress, the game ends as a loss and the result card offers a new game instead of cycling a card back and forth. It outlines the run and destination and explains the reason in the status line; it never peeks at hidden cards or the stock order.
 
 ## Languages
 

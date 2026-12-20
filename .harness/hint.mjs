@@ -65,6 +65,14 @@ const readHint = async () => JSON.parse(await evaluate(`JSON.stringify({
   columns: [...document.querySelectorAll('.sp-col-hint')].map(column => column.getAttribute('data-column')),
   selected: [...document.querySelectorAll('.sp-card-selected')].map(card => card.getAttribute('data-rank')),
   stock: document.querySelector('.sp-stock')?.classList.contains('sp-stock-hint') ?? false,
+  over: document.querySelector('.sp-result-card') !== null,
+  lost: document.querySelector('.sp-win')?.classList.contains('sp-win-lost') ?? false,
+  title: document.querySelector('.sp-result-title')?.textContent ?? '',
+  note: document.querySelector('.sp-result-note')?.textContent ?? '',
+  button: document.querySelector('.sp-result-btn')?.textContent ?? '',
+  score: document.querySelectorAll('.sp-meta-value')[0]?.textContent ?? '',
+  moves: document.querySelectorAll('.sp-meta-value')[1]?.textContent ?? '',
+  plays: JSON.parse(localStorage.getItem('dsh.spider.stats.v1') ?? '{}')?.['four-suits']?.played ?? 0,
 })`))
 
 // One setup move uncovers the nine, which then accepts the eight and reveals
@@ -135,8 +143,9 @@ hint = await readHint()
 console.log('fill:', JSON.stringify(hint))
 check('the hint fills an empty column before dealing', hint.status.includes('补上空列') && hint.columns.join(',') === '1' && hint.selected.join(',') === '8', JSON.stringify(hint))
 
-// With no stock and only a move that worsens the tableau, the hint says so
-// instead of pointing at a card that would bounce back on the next hint.
+// With no stock and only a move that worsens the tableau, the game is lost:
+// a failure card appears, the loss is counted once, and its button starts a
+// fresh game instead of bouncing a card back and forth.
 await boot(fixture([
   [['s2', 2, 3], ['s5', 5, 0]],
   [['t8', 8, 1], ['t6', 6, 2]],
@@ -145,7 +154,15 @@ await boot(fixture([
 await clickHint()
 hint = await readHint()
 console.log('stuck:', JSON.stringify(hint))
-check('the hint admits when it cannot find progress', hint.status.includes('没找到能推进') && hint.columns.length === 0 && hint.stock === false, JSON.stringify(hint))
+check('no progress opens the failure card', hint.over && hint.lost && hint.title === '游戏失败' && hint.note.includes('没有可以继续推进'), JSON.stringify(hint))
+check('the failure card offers a new game', hint.button === '开新局', hint.button)
+check('the stuck loss is counted once', hint.plays === 1, 'played=' + hint.plays)
+await evaluate(`document.querySelector('.sp-result-btn').click()`)
+await wait(500)
+const fresh = await readHint()
+console.log('new game:', JSON.stringify(fresh))
+check('the button starts a fresh game', !fresh.over && fresh.score === '0' && fresh.moves === '0', JSON.stringify(fresh))
+check('starting over after a loss does not count it twice', fresh.plays === 1, 'played=' + fresh.plays)
 
 console.log(failures === 0 ? '\nPASS: hints plan ahead and explain themselves' : `\nFAIL: ${failures}`)
 ws.close()

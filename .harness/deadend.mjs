@@ -67,7 +67,7 @@ r = JSON.parse((await send('Runtime.evaluate', { expression: `(() => {
   })
 })()`, returnByValue: true })).result.result.value)
 check('no move + no stock: the game is over', r.over && r.lost, JSON.stringify(r))
-check('the dead end is explained', r.title === '没有可走的棋了' && r.note.includes('牌堆已发完'), JSON.stringify({ t: r.title, n: r.note }))
+check('the dead end is explained', r.title === '游戏失败' && r.note.includes('没有可以继续推进'), JSON.stringify({ t: r.title, n: r.note }))
 check('the board is frozen', r.movesDisabled === true, String(r.movesDisabled))
 check('the loss is counted', r.stats === 1, 'played=' + r.stats)
 
